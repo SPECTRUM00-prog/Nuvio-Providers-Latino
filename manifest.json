@@ -1,11 +1,11 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.9.0",
+  "version": "2.11.0",
   "scrapers": [
     {
       "id": "cinecalidad",
       "name": "CineCalidad",
-      "description": "Películas y Series en Latino Full HD desde CineCalidad (Vimeos HLS + Magnets P2P Dual). Compatible NuvioTV QuickJS.",
+      "description": "PelĂ­culas y Series en Latino Full HD desde CineCalidad (Vimeos HLS + Magnets P2P Dual). Compatible NuvioTV QuickJS.",
       "version": "2.4.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -21,7 +21,7 @@
     {
       "id": "pelisgo",
       "name": "PelisGO",
-      "description": "Películas y Series en Latino y Castellano en 1080p (KeKi Direct HLS, Flix GoodStream, Magi Filemoon). v1.1: fix NuvioTV (QuickJS sin setTimeout) + timeout en cuerpo.",
+      "description": "PelĂ­culas y Series en Latino y Castellano en 1080p (KeKi Direct HLS, Flix GoodStream, Magi Filemoon). v1.1: fix NuvioTV (QuickJS sin setTimeout) + timeout en cuerpo.",
       "version": "1.1.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -38,7 +38,7 @@
     {
       "id": "lamovie",
       "name": "LaMovie",
-      "description": "Películas en Español Latino desde LaMovie (wp-api v1 + Vimeos HLS). Compatible NuvioTV QuickJS.",
+      "description": "PelĂ­culas en EspaĂ±ol Latino desde LaMovie (wp-api v1 + Vimeos HLS). Compatible NuvioTV QuickJS.",
       "version": "2.3.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -53,7 +53,7 @@
     {
       "id": "sololatino",
       "name": "SoloLatino",
-      "description": "Películas y Series en Español Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe).",
+      "description": "PelĂ­culas y Series en EspaĂ±ol Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe).",
       "version": "1.3.3",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -69,7 +69,7 @@
     {
       "id": "hackstore",
       "name": "HackStore",
-      "description": "Películas y Series en Español Latino desde HackStore2 (Vimeos, GoodStream, StreamWish, VidHide). v2.3: fix NuvioTV (QuickJS sin setTimeout/AbortController) + timeout en cuerpo.",
+      "description": "PelĂ­culas y Series en EspaĂ±ol Latino desde HackStore2 (Vimeos, GoodStream, StreamWish, VidHide). v2.3: fix NuvioTV (QuickJS sin setTimeout/AbortController) + timeout en cuerpo.",
       "version": "2.3.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -85,7 +85,7 @@
     {
       "id": "pelisforte",
       "name": "PelisForte",
-      "description": "Películas y Series en Latino/Castellano/Sub desde PelisForte (gateway mp4.nu + StreamWish/VidHide/Filemoon). Compatible NuvioTV QuickJS.",
+      "description": "PelĂ­culas y Series en Latino/Castellano/Sub desde PelisForte (gateway mp4.nu + StreamWish/VidHide/Filemoon). Compatible NuvioTV QuickJS.",
       "version": "1.1.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -101,7 +101,7 @@
     {
       "id": "pelispedia",
       "name": "PelisPedia",
-      "description": "Películas, Series y Anime en Español Latino desde PelisPedia (VidHide, StreamWish, Voe). v1.1: fix NuvioTV (QuickJS sin setTimeout) + timeout en cuerpo.",
+      "description": "PelĂ­culas, Series y Anime en EspaĂ±ol Latino desde PelisPedia (VidHide, StreamWish, Voe). v1.1: fix NuvioTV (QuickJS sin setTimeout) + timeout en cuerpo.",
       "version": "1.1.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -117,7 +117,7 @@
     {
       "id": "jkanime",
       "name": "JKAnime",
-      "description": "Anime en emisión y finalizados en Sub Español desde JKAnime con AniList Engine (Desu, VidHide, StreamWish, MP4Upload, Streamtape).",
+      "description": "Anime en emisiĂ³n y finalizados en Sub EspaĂ±ol desde JKAnime con AniList Engine (Desu, VidHide, StreamWish, MP4Upload, Streamtape).",
       "version": "1.4.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -134,7 +134,7 @@
     {
       "id": "animeav1",
       "name": "AnimeAV1",
-      "description": "Anime en Sub Español y Doblaje Latino con AniList Engine (Zilla HLS, MP4Upload, StreamWish). v1.2: fix NuvioTV (QuickJS sin setTimeout) + busqueda /api/search.",
+      "description": "Anime en Sub EspaĂ±ol y Doblaje Latino con AniList Engine (Zilla HLS, MP4Upload, StreamWish). v1.2: fix NuvioTV (QuickJS sin setTimeout) + busqueda /api/search.",
       "version": "1.2.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -151,7 +151,7 @@
     {
       "id": "animejara",
       "name": "AnimeJara",
-      "description": "Anime en emisión y finalizados en Sub, Latino y Castellano (StreamWish, Filemoon, VidHide, MP4Upload, Streamtape, YourUpload, Uqload, Mixdrop). SITIO CAIDO - deshabilitado.",
+      "description": "Anime en emisiĂ³n y finalizados en Sub, Latino y Castellano (StreamWish, Filemoon, VidHide, MP4Upload, Streamtape, YourUpload, Uqload, Mixdrop). SITIO CAIDO - deshabilitado.",
       "version": "1.0.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -166,9 +166,40 @@
       ]
     },
     {
+      "id": "latanime",
+      "name": "Latanime",
+      "description": "Anime en Castellano desde Latanime (OK.ru HLS H.264 144p-720p con resoluciĂ³n real + MP4Upload + DoodStream; descubre el slug por catĂ¡logo alfabĂ©tico sin Cloudflare). NANA, Tougen Anki, Novia de alquiler verificados. Compatible NuvioTV QuickJS.",
+      "version": "1.0.0",
+      "author": "SPECTRUM00-prog",
+      "supportedTypes": [
+        "tv"
+      ],
+      "filename": "providers/latanime.js",
+      "enabled": true,
+      "contentLanguage": [
+        "es"
+      ]
+    },
+    {
+      "id": "animeonlineninja",
+      "name": "AnimeOnlineNinja",
+      "description": "Anime Sub/Castellano desde ww4.animeonline.ninja (Dooplay): bĂºsqueda, episodio, player AJAX y gate WSSplash resuelto con mini-DOM ES5 + extractores MP4Upload/StreamTape/generic. DESHABILADO: el host del player devuelto por la DB del sitio (saidochesto.top) estĂ¡ NXDOMAIN; habilitar cuando el sitio apunte al dominio nuevo (el provider lee el host dinĂ¡micamente y funciona sin cambios).",
+      "version": "1.0.0",
+      "author": "SPECTRUM00-prog",
+      "supportedTypes": [
+        "tv"
+      ],
+      "filename": "providers/animeonlineninja.js",
+      "enabled": false,
+      "contentLanguage": [
+        "es",
+        "ja"
+      ]
+    },
+    {
       "id": "cinezo",
       "name": "Cinezo",
-      "description": "Películas y Series en Español Latino desde Cinezo (HLS directo por TMDB-ID: punkflix 4K + Flikhub, sin búsqueda). Compatible NuvioTV QuickJS.",
+      "description": "PelĂ­culas y Series en EspaĂ±ol Latino desde Cinezo (HLS directo por TMDB-ID: punkflix 4K + Flikhub, sin bĂºsqueda). Compatible NuvioTV QuickJS.",
       "version": "1.0.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -184,7 +215,7 @@
     {
       "id": "tubepelis",
       "name": "TubePelis",
-      "description": "Películas en Español Latino desde TubePelis (Byse HLS 1080p con POW+AES en ES5 puro, DoodStream). Compatible NuvioTV QuickJS.",
+      "description": "PelĂ­culas en EspaĂ±ol Latino desde TubePelis (Byse HLS 1080p con POW+AES en ES5 puro, DoodStream). Compatible NuvioTV QuickJS.",
       "version": "1.0.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
@@ -197,4 +228,4 @@
       ]
     }
   ]
-} 
+}
