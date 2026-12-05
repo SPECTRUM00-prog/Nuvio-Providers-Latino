@@ -190,7 +190,7 @@
         "tv"
       ],
       "filename": "providers/animeonlineninja.js",
-      "enabled": true,
+      "enabled": false,
       "contentLanguage": [
         "es",
         "ja"
