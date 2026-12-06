@@ -1,6 +1,6 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.12.0",
+  "version": "2.13.0",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -151,8 +151,8 @@
     {
       "id": "animejara",
       "name": "AnimeJara",
-      "description": "Anime en emisión y finalizados en Sub, Latino y Castellano (StreamWish, Filemoon, VidHide, MP4Upload, Streamtape, YourUpload, Uqload, Mixdrop). SITIO CAIDO - deshabilitado.",
-      "version": "1.0.0",
+      "description": "Anime en emisión y finalizados en Sub, Latino y Castellano (StreamWish, Filemoon, VidHide, MP4Upload, Streamtape, YourUpload, Uqload, Mixdrop). SITIO CAIDO - deshabilitado. v1.0.1: fix NuvioTV (QuickJS sin setTimeout) listo para reactivación.",
+      "version": "1.0.1",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
