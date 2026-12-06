@@ -61,12 +61,24 @@ var DEFAULT_HEADERS = {
 // 1. HELPERS DE RED (HERMES / TV SAFE — capa SoloLatino v1.3 / JKAnime)
 // ==========================================
 
+// FIX NuvioTV QuickJS (v1.0.1): el runtime de la TV NO expone setTimeout/
+// clearTimeout (Hermes móvil sí). Con try/catch el timeout local se degrada a
+// no-op; protegen el deadline global y los timeouts del puente nativo.
+// Sin esto, cada fetch devolvía null en NuvioTV.
+function timerSet(fn, ms) {
+    try { return setTimeout(fn, ms); } catch (eT) { return null; }
+}
+
+function timerClear(t) {
+    try { if (t) clearTimeout(t); } catch (eT) {}
+}
+
 function fetchWithTimeout(url, options, timeoutMs) {
     var limit = timeoutMs || NETWORK_TIMEOUT;
     var timer = null;
 
     var timeoutPromise = new Promise(function (_, reject) {
-        timer = setTimeout(function () {
+        timer = timerSet(function () {
             reject(new Error("Timeout " + limit + "ms"));
         }, limit);
     });
@@ -75,17 +87,17 @@ function fetchWithTimeout(url, options, timeoutMs) {
     try {
         fetchPromise = fetch(url, options || {});
     } catch (eSync) {
-        if (timer) clearTimeout(timer);
+        timerClear(timer);
         return Promise.resolve(null);
     }
 
     return Promise.race([fetchPromise, timeoutPromise])
         .then(function (res) {
-            if (timer) clearTimeout(timer);
+            timerClear(timer);
             return res;
         })
         .catch(function () {
-            if (timer) clearTimeout(timer);
+            timerClear(timer);
             return null;
         });
 }
@@ -95,17 +107,17 @@ function bodyWithTimeout(res, method, timeoutMs) {
     var limit = timeoutMs || NETWORK_TIMEOUT;
     return new Promise(function (resolve) {
         var settled = false;
-        var timer = setTimeout(function () {
+        var timer = timerSet(function () {
             if (!settled) { settled = true; resolve(null); }
         }, limit);
         try {
             res[method]().then(function (data) {
-                if (!settled) { settled = true; clearTimeout(timer); resolve(data); }
+                if (!settled) { settled = true; timerClear(timer); resolve(data); }
             }).catch(function () {
-                if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
+                if (!settled) { settled = true; timerClear(timer); resolve(null); }
             });
         } catch (e) {
-            if (!settled) { settled = true; clearTimeout(timer); resolve(null); }
+            if (!settled) { settled = true; timerClear(timer); resolve(null); }
         }
     });
 }
@@ -385,4 +397,4 @@ function getStreams(tmdbId, mediaType, season, episode) {
 // Forma de export idéntica a JKAnime/SoloLatino (verificada en NuvioTV).
 if (typeof module !== "undefined") {
     module.exports = { getStreams: getStreams };
-}
+} 
