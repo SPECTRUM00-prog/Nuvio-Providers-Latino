@@ -3,6 +3,9 @@
  * Motor: Multi-Catálogo Universal (TMDB, Cinemeta y Kitsu Safe)
  * Versión Oficial Restaurada: Basada en la arquitectura del 14 de Octubre (Probada en NuvioTV / Firestick)
  * Reglas Hermes: ES5 estricto, Zero-Dependencies, clearTimeout seguro (sin AbortController).
+ * v1.0.1 (2026-12): fix NuvioTV QuickJS sin setTimeout (timerSet/timerClear con
+ * degradación, mismo resultado que el guard HAS_TIMER del resto de providers)
+ * + guard defensivo en normalize. Listo para reactivación cuando el sitio vuelva.
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -18,26 +21,73 @@ var DEFAULT_HEADERS = {
 };
 
 // ==========================================
-// 1. HELPERS DE RED & TIMEOUT (HERMES SAFE)
+// 1. HELPERS DE RED & TIMEOUT (HERMES / QUICKJS / NUVIOTV SAFE)
 // ==========================================
+
+// FIX NuvioTV QuickJS (v1.0.1): el runtime de la TV NO expone setTimeout/
+// clearTimeout (Hermes móvil sí). Antes, el setTimeout dentro del executor
+// de la Promise lanzaba ReferenceError -> promesa rechazada al instante ->
+// Promise.race rechazaba -> TODO fetch devolvía null en TV. Con try/catch el
+// timeout local se degrada a no-op (mismo patrón HAS_TIMER de los otros 9
+// providers); protegen el deadline y los timeouts del puente nativo OkHttp.
+function timerSet(fn, ms) {
+    try { return setTimeout(fn, ms); } catch (eT) { return null; }
+}
+
+function timerClear(t) {
+    try { if (t) clearTimeout(t); } catch (eT) {}
+}
+
+// Regla 4: el body también puede colgarse tras recibir headers HTTP 200.
+var MAX_BODY_CHARS = 1000000;
+
+function bodyWithTimeout(res, method, timeoutMs) {
+    var limit = timeoutMs || NETWORK_TIMEOUT;
+    return new Promise(function (resolve) {
+        var settled = false;
+        var timer = timerSet(function () {
+            if (!settled) { settled = true; resolve(null); }
+        }, limit);
+        try {
+            res[method]().then(function (data) {
+                if (!settled) { settled = true; timerClear(timer); resolve(data); }
+            }).catch(function () {
+                if (!settled) { settled = true; timerClear(timer); resolve(null); }
+            });
+        } catch (e) {
+            if (!settled) { settled = true; timerClear(timer); resolve(null); }
+        }
+    });
+}
+
+function textWithTimeout(res, timeoutMs) {
+    return bodyWithTimeout(res, "text", timeoutMs).then(function (txt) {
+        if (typeof txt === "string" && txt.length > MAX_BODY_CHARS) return txt.slice(0, MAX_BODY_CHARS);
+        return txt;
+    });
+}
+
+function jsonWithTimeout(res, timeoutMs) {
+    return bodyWithTimeout(res, "json", timeoutMs);
+}
 
 function fetchWithTimeout(url, options, timeoutMs) {
     var limit = timeoutMs || NETWORK_TIMEOUT;
     var timer = null;
 
     var timeoutPromise = new Promise(function(_, reject) {
-        timer = setTimeout(function() {
+        timer = timerSet(function() {
             reject(new Error("Timeout"));
         }, limit);
     });
 
     return Promise.race([fetch(url, options || {}), timeoutPromise])
         .then(function(res) {
-            if (timer) clearTimeout(timer);
+            timerClear(timer);
             return res;
         })
         .catch(function() {
-            if (timer) clearTimeout(timer);
+            timerClear(timer);
             return null;
         });
 }
@@ -55,10 +105,12 @@ function decodeHtmlEntities(str) {
 
 function cleanTitle(str) {
     if (!str) return "";
-    return decodeHtmlEntities(str)
-        .toLowerCase()
-        .normalize("NFD")
-        .replace(/[\u0300-\u036f]/g, "")
+    var norm = decodeHtmlEntities(str).toLowerCase();
+    // Guard defensivo: si el runtime no soporta normalize, seguir sin él.
+    try {
+        norm = norm.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+    } catch (eNorm) {}
+    return norm
         .replace(/[^a-z0-9\s-]/g, " ")
         .replace(/\s+/g, " ")
         .trim();
@@ -188,7 +240,7 @@ function probeM3u8Quality(m3u8Url, headers) {
     return fetchWithTimeout(m3u8Url, { headers: headers || { "User-Agent": USER_AGENT }, redirect: "follow" }, 2800)
         .then(function(res) {
             if (!res || !res.ok) return "720p";
-            return res.text();
+            return textWithTimeout(res);
         })
         .then(function(text) {
             if (!text || text.indexOf("#EXT-X-STREAM-INF") === -1) {
@@ -237,7 +289,7 @@ function resolveStreamWish(url) {
     var targetUrl = idMatch ? "https://playerwish.com/e/" + idMatch[1] : url;
 
     return fetchWithTimeout(targetUrl, { headers: { "User-Agent": USER_AGENT, "Referer": targetUrl }, redirect: "follow" }, 2800)
-        .then(function(res) { return res ? res.text() : ""; })
+        .then(function(res) { return res ? textWithTimeout(res) : ""; })
         .then(function(html) {
             var direct = html.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
             if (direct) {
@@ -261,7 +313,7 @@ function resolveStreamWish(url) {
 
 function resolveFilemoon(url) {
     return fetchWithTimeout(url, { headers: { "User-Agent": USER_AGENT, "Referer": url }, redirect: "follow" }, 2800)
-        .then(function(res) { return res ? res.text() : ""; })
+        .then(function(res) { return res ? textWithTimeout(res) : ""; })
         .then(function(html) {
             var direct = html.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
             if (direct) {
@@ -285,7 +337,7 @@ function resolveFilemoon(url) {
 
 function resolveVidHide(url) {
     return fetchWithTimeout(url, { headers: { "User-Agent": USER_AGENT, "Referer": url }, redirect: "follow" }, 2800)
-        .then(function(res) { return res ? res.text() : ""; })
+        .then(function(res) { return res ? textWithTimeout(res) : ""; })
         .then(function(html) {
             var direct = html.match(/(?:file|source|src)\s*:\s*["'](https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)["']/i);
             if (direct) {
@@ -317,7 +369,7 @@ function resolveMp4upload(url) {
     }
 
     return fetchWithTimeout(embedUrl, { headers: { "User-Agent": USER_AGENT, "Referer": "https://www.mp4upload.com/" }, redirect: "follow" }, 2800)
-        .then(function(res) { return res ? res.text() : ""; })
+        .then(function(res) { return res ? textWithTimeout(res) : ""; })
         .then(function(html) {
             if (!html) return null;
 
@@ -345,7 +397,7 @@ function resolveStreamtape(url) {
     if (targetUrl.indexOf("http") !== 0) targetUrl = "https://" + targetUrl.replace(/^\/\//, "");
 
     return fetchWithTimeout(targetUrl, { headers: { "User-Agent": USER_AGENT, "Referer": targetUrl }, redirect: "follow" }, 2800)
-        .then(function(res) { return res ? res.text() : ""; })
+        .then(function(res) { return res ? textWithTimeout(res) : ""; })
         .then(function(html) {
             var match = html.match(/document\.getElementById\(['"](?:robotlink|ideoolink|noroot)['"]\)\.innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*(?:\(['"]([^'"]+)['"]\)\.substring\((\d+)\)|['"]([^'"]+)['"])/i);
             if (match) {
@@ -365,7 +417,7 @@ function resolveYourUpload(url) {
     }
 
     return fetchWithTimeout(realUrl, { headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" }, redirect: "follow" }, 2800)
-        .then(function(res) { return res ? res.text() : ""; })
+        .then(function(res) { return res ? textWithTimeout(res) : ""; })
         .then(function(html) {
             var fileMatch = html.match(/file:\s*["']([^"']+\.mp4(?:\?[^"'\s\\]*)?)["']/i) ||
                             html.match(/property=["']og:video["']\s*content=["']([^"']+)["']/i);
@@ -407,7 +459,7 @@ function searchAnimeJara(query) {
         },
         body: "action=live_search&s=" + encodeURIComponent(query)
     }, 2800)
-    .then(function(res) { return res ? res.json() : null; })
+    .then(function(res) { return res ? jsonWithTimeout(res) : null; })
     .then(function(json) {
         if (json && json.success && json.data && Array.isArray(json.data.animes)) {
             return json.data.animes;
@@ -487,7 +539,7 @@ function resolveEpisodeMultiplayers(animeItem, sNum, eNum, isMovie, absoluteEp) 
         var targetPage = pageUrls[pIdx];
 
         return fetchWithTimeout(targetPage, { headers: DEFAULT_HEADERS, redirect: "follow" }, 2800)
-            .then(function(res) { return res ? res.text() : ""; })
+            .then(function(res) { return res ? textWithTimeout(res) : ""; })
             .then(function(html) {
                 if (!html || html.length < 150) return tryNextPage(pIdx + 1);
 
@@ -516,7 +568,7 @@ function extractStreamsFromMultiplayerUrl(item) {
         },
         redirect: "follow"
     }, 2800)
-    .then(function(res) { return res ? res.text() : ""; })
+    .then(function(res) { return res ? textWithTimeout(res) : ""; })
     .then(function(html) {
         if (!html || html.length < 50) return [];
 
@@ -581,7 +633,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
     return fetchWithTimeout(tmdbUrl, {}, 2800)
         .then(function(res) {
             if (!res || !res.ok) throw new Error("TMDB Error");
-            return res.json();
+            return jsonWithTimeout(res);
         })
         .then(function(meta) {
             var origLang = meta.original_language || "";
@@ -717,4 +769,4 @@ function getStreams(tmdbId, mediaType, season, episode) {
 
 if (typeof module !== "undefined") {
     module.exports = { getStreams: getStreams };
-}
+} 
