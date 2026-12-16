@@ -1,51 +1,41 @@
 /**
  * Plugin de SoloLatino (Peliculas y Series) para Nuvio Media Hub
  * Motor: Criptografia PoW Dinamica + AES-256-CBC en JS Puro (Zero-Dependencies)
- * Resolvers: VidHide (morencius/acek-cdn), StreamWish (playerwish), Voe, Mixdrop,
- *            MP4Upload, Streamtape, Filemoon + generico para hosts desconocidos
+ * Resolvers: VidHide (morencius/acek-cdn), StreamWish (playerwish), Voe (gate ALTCHA
+ *            PBKDF2), Mixdrop, MP4Upload, Streamtape, Filemoon + generico
  *
- * Cambios v2.0 (2026-11) - reconstruccion con la logica probada en jkanime v2.9:
- *  1) CAPA RUNTIME ADAPTATIVA (el fix critico de TV): el QuickJS de NuvioTV
- *     (dokar quickjs-kt + polyfill de PluginRuntime.kt) NO define setTimeout/
- *     clearTimeout. La v1.1.1 los usaba sin condition -> cada fetch rechazaba al
- *     instante y el provider devolvia 0 streams SOLO en TV. Ahora: HAS_TIMER
- *     detecta el runtime; si no hay timer (TV) se usa fetch directo con el limite
- *     real de OkHttp (30s/30s) y un presupuesto global Date.now() de 45s; si hay
- *     timer (Hermes movil / PC / Node) se conserva el timeout por llamada.
- *  2) ORDEN DE RUTAS CORREGIDO: pelispedia.mov/vidurl/{clave}/ PRIMERO (responde
- *     200 con dataLink LINK_CHALLENGE hoy) y embed69.org/f/{clave} como respaldo
- *     (403 WAF Anubis a clientes no-navegador; puede volver a servir desde IPs
- *     residenciales). Antes se quemaba 1 peticion 403 por clave.
- *  3) CLAVES TV CORREGIDAS: el mirror indexa episodios como {imdbSerie}-SxEE con
- *     episodio a 2 digitos (verificado: tt3581920-1x01 = 200; tt3581920-1x1,
- *     -s1e01 y el tt del EPISODIO = 404). La v1.1.1 anteponia el tt del episodio
- *     -> nunca acertaba. Orden: serie-s x ee2, serie-s x e, serie plana (ultimo
- *     recurso con aviso de posible episodio por defecto). Se elimino la peticion
- *     a TMDB /season/../episode/external_ids (su tt de episodio no sirve aqui).
- *  4) CALIDAD POR FAMILIA (leccion acek-cdn de jkanime): los m3u8 de VidHide
- *     viven en CDNs ajenos (acek-cdn.com, etc.). Mapa VSW (x/o/h=1080p, n=720p,
- *     l=480p) aplicado a TODA la familia vidhide/streamwish/filemoon + acek-cdn,
- *     en vez del mapa generico que etiquetaba 1080p como 720p.
- *  5) RESOLVERS AMPLIADOS: Mixdrop, MP4Upload, Streamtape y Filemoon (portados
- *     de jkanime v2.9, ya validados en vivo) + resolver generico para hosts
- *     desconocidos (voe, d-s.io...) que busca m3u8/mp4 en HTML crudo y en el
- *     packer desempaquetado. Los hosts de descarga (mediafire/mega/1fichier) se
- *     saltan sin gastar peticiones.
- *  6) DEDUPE por URL exacta + orden final por calidad (1080p primero, desempate
- *     estable por orden de aparicion) - Regla 8.
- *  7) DIAGNOSTICO: todo el rastro va por console.error con tag [SoloLatino][v2.0]
- *     porque NuvioTV/FireOS silencia console.log en release.
- *  8) solvePoW con tope de tiempo (Date.now) para no quemar el presupuesto de
- *     45s si el runtime es lento; parseo tolerante de dataLink si JSON.parse
- *     falla; getStreams garantizado a devolver Promesa -> [] ante cualquier fallo.
+ * Cambios v2.1 (2026-12) - contra los "se queda cargando" de TV:
+ *  1) CHEQUEO DE SALUD DEL M3U8 (la causa raiz de Coraline/Rio): la familia
+ *     vidhide/streamwish rota CDNs (dramiyos-cdn, cdn-centaurus, premilkyway...)
+ *     y nodos enteros devuelven 502 con pagina "500 ERROR" de nginx o cuelgan
+ *     sin responder. El v2.0 tomaba la calidad de la URL (_,l,n,h,.urlset) SIN
+ *     verificar el master, asi que entregaba streams muertos que Nuvio dejaba
+ *     cargando para siempre. Ahora el master se descarga SIEMPRE (2 intentos):
+ *     - 200 con #EXTM3U  -> stream vivo, calidad real desde RESOLUTION.
+ *     - 502 dos veces    -> nodo roto confirmado -> el stream se descarta.
+ *     - timeout dos veces -> incierto -> se conserva pero al final de la lista.
+ *  2) ORDEN VERIFICADO-PRIMERO: vivos primero (por calidad), inciertos detras.
+ *     Un 1080p muerto ya no se sortea antes que un 720p vivo.
+ *  3) RESOLVER VOE NUEVO (respaldo cuando todo lo demas esta roto): voe.sx ahora
+ *     redirige por JS a un worker con gate ALTCHA ("Confirm you're human") cuyo
+ *     challenge es PBKDF2/SHA-256 cost=10000 + keyPrefix 00. Se implementa
+ *     PBKDF2-HMAC-SHA256 en JS puro sobre el motor sha256 existente (verificado
+ *     byte a byte contra PBKDF2 nativo) y el descifrado del blob del player
+ *     (ROT13 -> delimitadores -> doble base64 con shift -3), extraido del loader
+ *     real de voe. Cada embed voe revela su master.m3u8 real (latencywriter-uplink).
+ *     Se intenta SOLO si la ruta principal no dio ni un stream vivo, con tope de
+ *     tiempo por si el runtime es lento (QuickJS TV).
  *
- * Herencia v1.1.1 (se conserva):
- *  - fetch(url, options || {}) + try/catch sincrono (puente __native_fetch).
- *  - Timeout tambien sobre el CUERPO (textWithTimeout/jsonWithTimeout).
- *  - Ruta dual de descifrado: LINK_CHALLENGE (sin PoW) y POW_CHALLENGE (PoW
- *    + sha256 del challenge + nonce + salt).
- *  - SHA-256 y AES-256-CBC propios (zero-deps), buffers pre-asignados en la
- *    ruta rapida del PoW y ruta general multi-bloque para challenges largos.
+ * Herencia v2.0 (se conserva):
+ *  - CAPA RUNTIME ADAPTATIVA: QuickJS de NuvioTV no define setTimeout; HAS_TIMER
+ *    decide entre fetch directo (OkHttp 30s/30s + presupuesto global 45s) o
+ *    timeout por llamada (Hermes movil / PC / Node).
+ *  - Dual LINK_CHALLENGE / POW_CHALLENGE del mirror pelispedia/embed69.
+ *  - SHA-256 y AES-256-CBC propios (zero-deps), rutas rapidas pre-asignadas.
+ *  - Orden de rutas pelispedia.mov/vidurl primero, embed69 de respaldo.
+ *  - Claves TV {imdb}-SxEE con episodio a 2 digitos.
+ *  - Dedupe por URL + descarga-skip para mediafire/mega/1fichier/pixeldrain.
+ *  - Diagnostico por console.error con tag [SoloLatino][v2.1].
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -54,7 +44,7 @@ var MIRROR_URL = "https://pelispedia.mov";
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 var NETWORK_TIMEOUT = 2800;
 
-var LOG_TAG = "[SoloLatino][v2.0]";
+var LOG_TAG = "[SoloLatino][v2.1]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -65,6 +55,13 @@ var LOG_TAG = "[SoloLatino][v2.0]";
 var HAS_TIMER = (typeof setTimeout === "function");
 var GLOBAL_BUDGET_MS = 45000;
 var START_TS = 0;
+
+// Limites del respaldo voe (se intenta solo si no hay nada vivo):
+// - la cadena de fetches/poW/post cuesta ~5-8s; el PoW PBKDF2 cuesta por
+//   candidato ~20k compresiones sha256. 14s de tope cubre contadores bajos
+//   en QuickJS y casi todos los casos en V8/Hermes.
+var VOE_POW_DEADLINE_MS = 14000;
+var VOE_MIN_REMAINING_MS = 18000;
 
 function tvNow() {
     try { return Date.now(); } catch (e2) { return 0; }
@@ -182,6 +179,45 @@ function fetchWithTimeout(url, options, timeoutMs) {
         });
 }
 
+// Cookies: el gate ALTCHA exige XSRF/session entre GET y POST. El puente de
+// Nuvio no guarda cookies entre llamadas -> capturar Set-Cookie y devolverlas
+// en el header Cookie (patron ya probado en pelisgo.js).
+function captureCookies(res, jar) {
+    try {
+        if (!res || !res.headers || !jar) return;
+        var pairs = [];
+        if (typeof res.headers.getSetCookie === "function") {
+            var arr = res.headers.getSetCookie();
+            for (var i = 0; i < arr.length; i++) {
+                var nv = String(arr[i] || "").split(";")[0];
+                if (nv && nv.indexOf("=") !== -1) pairs.push(nv);
+            }
+        }
+        if (pairs.length === 0 && typeof res.headers.get === "function") {
+            var raw = String(res.headers.get("set-cookie") || "");
+            if (raw) {
+                var chunks = raw.split(/,(?=[A-Za-z0-9_.-]+=[A-Za-z0-9_.\-\/+~]*)/);
+                for (var c = 0; c < chunks.length; c++) {
+                    var nv2 = chunks[c].split(";")[0].trim();
+                    if (nv2 && nv2.indexOf("=") !== -1) pairs.push(nv2);
+                }
+            }
+        }
+        for (var p = 0; p < pairs.length; p++) {
+            var name = pairs[p].split("=")[0];
+            var replaced = false;
+            for (var q = 0; q < jar.length; q++) {
+                if (jar[q].split("=")[0] === name) { jar[q] = pairs[p]; replaced = true; break; }
+            }
+            if (!replaced) jar.push(pairs[p]);
+        }
+    } catch (eCk) {}
+}
+
+function cookieHeader(jar) {
+    try { return jar && jar.length ? jar.join("; ") : null; } catch (eJ) { return null; }
+}
+
 function decodeB64ToBytes(b64) {
     var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
     var str = String(b64).replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+/=]/g, "").replace(/[=]+$/, "");
@@ -191,6 +227,26 @@ function decodeB64ToBytes(b64) {
         buffer = chars.indexOf(buffer);
     }
     return new Uint8Array(output);
+}
+
+function encodeBytesToB64(bytes) {
+    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var out = "";
+    var i;
+    for (i = 0; i + 2 < bytes.length; i += 3) {
+        out += chars[bytes[i] >> 2] + chars[((bytes[i] & 3) << 4) | (bytes[i + 1] >> 4)] +
+               chars[((bytes[i + 1] & 15) << 2) | (bytes[i + 2] >> 6)] + chars[bytes[i + 2] & 63];
+    }
+    if (i < bytes.length) {
+        out += chars[bytes[i] >> 2];
+        if (i + 1 < bytes.length) {
+            out += chars[((bytes[i] & 3) << 4) | (bytes[i + 1] >> 4)] + chars[(bytes[i + 1] & 15) << 2];
+        } else {
+            out += chars[(bytes[i] & 3) << 4] + "=";
+        }
+        out += "=";
+    }
+    return out;
 }
 
 function stringToUtf8Bytes(str) {
@@ -227,6 +283,14 @@ function utf8BytesToString(bytes) {
         }
     }
     return str;
+}
+
+function hexToBytes(hex) {
+    var out = new Uint8Array(hex.length >> 1);
+    for (var i = 0; i < out.length; i++) {
+        out[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+    }
+    return out;
 }
 
 function pad2(n) {
@@ -397,7 +461,163 @@ function sha256(input) {
 }
 
 // ==========================================
-// 3. MOTOR AES-256-CBC PURO
+// 3. PBKDF2-HMAC-SHA256 PARA EL GATE ALTCHA DE VOE (JS PURO)
+// El challenge real (verificado en vivo): {"parameters":{"algorithm":
+// "PBKDF2/SHA-256","cost":10000,"keyLength":32,"keyPrefix":"00","nonce":"<hex>",
+// "salt":"<hex>"},"signature":"..."}. Solucion = menor counter >= 0 tal que
+// PBKDF2(password=nonce||uint32BE(counter), salt, cost, 32) empieza con 0x00.
+// Se valida en Node contra pbkdf2Sync: counter y derivedKey identicos.
+// Sin asignaciones en el bucle caliente (20000+ iteraciones por candidato).
+// ==========================================
+
+// Buffers y estados PRE-ASIGNADOS (cero asignaciones en el bucle caliente:
+// 10000 iteraciones x candidato, ~20000 compresiones; crear arrays dentro del
+// bucle mataria al GC de QuickJS en la TV).
+var ALT_W = new Uint32Array(64);
+var ALT_IPAD = new Uint8Array(64);
+var ALT_OPAD = new Uint8Array(64);
+var ALT_IPAD_VIEW = new DataView(ALT_IPAD.buffer);
+var ALT_OPAD_VIEW = new DataView(ALT_OPAD.buffer);
+var ALT_INNER = new Uint8Array(64);
+var ALT_INNER_VIEW = new DataView(ALT_INNER.buffer);
+var ALT_OUTER = new Uint8Array(64);
+var ALT_OUTER_VIEW = new DataView(ALT_OUTER.buffer);
+var ALT_SALTMSG = new Uint8Array(64);
+var ALT_SALTMSG_VIEW = new DataView(ALT_SALTMSG.buffer);
+var ALT_PW = new Uint8Array(20);
+var ALT_IPS = [0, 0, 0, 0, 0, 0, 0, 0];
+var ALT_OPS = [0, 0, 0, 0, 0, 0, 0, 0];
+var ALT_U = [0, 0, 0, 0, 0, 0, 0, 0];
+var ALT_I = [0, 0, 0, 0, 0, 0, 0, 0];
+var ALT_ACC = [0, 0, 0, 0, 0, 0, 0, 0];
+
+function solvePbkdf2Altcha(nonceHex, saltHex, cost, deadlineMs) {
+    var nonceB = hexToBytes(nonceHex);
+    var saltB = hexToBytes(saltHex);
+    if (!cost || cost < 1 || cost > 60000) cost = 10000;
+
+    var t0 = tvNow();
+    var powDeadline = deadlineMs || VOE_POW_DEADLINE_MS;
+
+    // salt || INT(1) ya con padding (bitlen fijo (64+20)*8 = 0x2A0)
+    ALT_SALTMSG.set(saltB, 0);
+    ALT_SALTMSG_VIEW.setUint32(16, 1, false);
+    ALT_SALTMSG[20] = 0x80;
+    ALT_SALTMSG_VIEW.setUint32(60, 0x2A0, false);
+    // bloques de 64 bytes para iteraciones HMAC: [digest 32b][0x80][ceros][bitlen 0x300]
+    ALT_INNER[32] = 0x80;
+    ALT_INNER_VIEW.setUint32(60, 0x300, false);
+    ALT_OUTER[32] = 0x80;
+    ALT_OUTER_VIEW.setUint32(60, 0x300, false);
+
+    var s, i;
+    for (s = 0; s < 8; s++) ALT_IPS[s] = SHA256_IV[s];
+
+    for (var counter = 0; counter < 1000000; counter++) {
+        if ((counter & 3) === 0 && (tvNow() - t0) > powDeadline) return -1;
+
+        ALT_PW.set(nonceB, 0);
+        ALT_PW[16] = (counter >>> 24) & 0xff;
+        ALT_PW[17] = (counter >>> 16) & 0xff;
+        ALT_PW[18] = (counter >>> 8) & 0xff;
+        ALT_PW[19] = counter & 0xff;
+
+        for (i = 0; i < 20; i++) { ALT_IPAD[i] = ALT_PW[i] ^ 0x36; ALT_OPAD[i] = ALT_PW[i] ^ 0x5c; }
+        for (i = 20; i < 64; i++) { ALT_IPAD[i] = 0x36; ALT_OPAD[i] = 0x5c; }
+
+        for (s = 0; s < 8; s++) { ALT_IPS[s] = SHA256_IV[s]; ALT_OPS[s] = SHA256_IV[s]; }
+        sha256Schedule(ALT_IPAD_VIEW, 0, ALT_W);
+        sha256Compress(ALT_IPS, ALT_W);
+        sha256Schedule(ALT_OPAD_VIEW, 0, ALT_W);
+        sha256Compress(ALT_OPS, ALT_W);
+
+        // U1 = HMAC(pw, salt||INT(1)): inner desde el estado ipad, outer desde opad
+        for (s = 0; s < 8; s++) ALT_U[s] = ALT_IPS[s];
+        sha256Schedule(ALT_SALTMSG_VIEW, 0, ALT_W);
+        sha256Compress(ALT_U, ALT_W);
+        for (s = 0; s < 8; s++) ALT_OUTER_VIEW.setUint32(s * 4, ALT_U[s] >>> 0, false);
+        for (s = 0; s < 8; s++) ALT_U[s] = ALT_OPS[s];
+        sha256Schedule(ALT_OUTER_VIEW, 0, ALT_W);
+        sha256Compress(ALT_U, ALT_W);
+
+        // acumulador XOR de PBKDF2 (T = U1 ^ U2 ^ ... ^ Uc)
+        for (s = 0; s < 8; s++) ALT_ACC[s] = ALT_U[s];
+
+        for (var it = 1; it < cost; it++) {
+            for (s = 0; s < 8; s++) ALT_INNER_VIEW.setUint32(s * 4, ALT_U[s] >>> 0, false);
+            for (s = 0; s < 8; s++) ALT_I[s] = ALT_IPS[s];
+            sha256Schedule(ALT_INNER_VIEW, 0, ALT_W);
+            sha256Compress(ALT_I, ALT_W);
+            for (s = 0; s < 8; s++) ALT_OUTER_VIEW.setUint32(s * 4, ALT_I[s] >>> 0, false);
+            for (s = 0; s < 8; s++) ALT_U[s] = ALT_OPS[s];
+            sha256Schedule(ALT_OUTER_VIEW, 0, ALT_W);
+            sha256Compress(ALT_U, ALT_W);
+            for (s = 0; s < 8; s++) ALT_ACC[s] = (ALT_ACC[s] ^ ALT_U[s]) | 0;
+        }
+
+        if ((ALT_ACC[0] >>> 24) === 0) {
+            var hex = "";
+            for (var k = 0; k < 8; k++) {
+                var hx = (ALT_ACC[k] >>> 0).toString(16);
+                while (hx.length < 8) hx = "0" + hx;
+                hex += hx;
+            }
+            return { counter: counter, derivedKey: hex, took: (tvNow() - t0) };
+        }
+    }
+    return -1;
+}
+
+// Descifrado del blob JSON del player de voe (portado del loader real):
+// ROT13 -> delimitadores ['@$','^^','~@','%?','*~','!!','#&'] -> '_' ->
+// quitar '_' -> base64 -> cada char -3 -> invertir -> base64 -> JSON.
+function rot13(str) {
+    var out = "";
+    for (var i = 0; i < str.length; i++) {
+        var c = str.charCodeAt(i);
+        if (c >= 65 && c <= 90) c = ((c - 65 + 13) % 26) + 65;
+        else if (c >= 97 && c <= 122) c = ((c - 97 + 13) % 26) + 97;
+        out += String.fromCharCode(c);
+    }
+    return out;
+}
+
+function decodeVoeBlob(blob) {
+    var s = rot13(String(blob || ""));
+    var delims = ["@$", "^^", "~@", "%?", "*~", "!!", "#&"];
+    for (var d = 0; d < delims.length; d++) {
+        s = s.split(delims[d]).join("_");
+    }
+    s = s.split("_").join("");
+    var step1 = decodeB64ToBytes(s);
+    if (!step1.length) return "";
+    var shifted = "";
+    for (var i = 0; i < step1.length; i++) {
+        shifted += String.fromCharCode(step1[i] - 3);
+    }
+    var rev = "";
+    for (var r = shifted.length - 1; r >= 0; r--) {
+        rev += shifted.charAt(r);
+    }
+    var step2 = decodeB64ToBytes(rev);
+    if (!step2.length) return "";
+    return utf8BytesToString(step2);
+}
+
+// Extrae el m3u8 real del config de voe (con fallback por regex si JSON.parse falla)
+function voeSourceFromConfig(configJson) {
+    if (!configJson) return null;
+    try {
+        var cfg = JSON.parse(configJson);
+        if (cfg && cfg.source && cfg.source.indexOf("http") === 0) return cfg.source;
+        if (cfg && cfg.file && cfg.file.indexOf("http") === 0) return cfg.file;
+    } catch (eP) {}
+    var m = configJson.match(/"source"\s*:\s*"([^"]+)"/) || configJson.match(/"(?:file|url)"\s*:\s*"(https?:[^"]+\.m3u8[^"]*)"/);
+    return m ? m[1] : null;
+}
+
+// ==========================================
+// 4. MOTOR AES-256-CBC PURO
 // ==========================================
 
 var SBOX = new Uint8Array([
@@ -515,7 +735,7 @@ function decryptAES(encryptedBase64, aesKeyBytes) {
 }
 
 // ==========================================
-// 4. DESEMPAQUETADOR DEAN EDWARDS (MULTI-BLOQUE)
+// 5. DESEMPAQUETADOR DEAN EDWARDS (MULTI-BLOQUE)
 // ==========================================
 
 function unpackFromHtml(html) {
@@ -554,17 +774,15 @@ function unpackFromHtml(html) {
 }
 
 // ==========================================
-// 5. DETECCION DINAMICA DE CALIDAD (REGLA 7, MAPA POR FAMILIA)
+// 6. CHEQUEO DE SALUD + CALIDAD DEL M3U8 (NUEVO EN v2.1)
+// El v2.0 etiquetaba calidad desde la URL sin verificar el master: entregaba
+// streams 502 que Nuvio dejaba cargando para siempre. Ahora el master SIEMPRE
+// se descarga (2 intentos): vivos confirman calidad desde RESOLUTION; 502
+// consistente = nodo roto = se descarta; timeout consistente = incierto.
 // ==========================================
 
 function isVswFamilyHost(u) {
-    // Familia VidHide/StreamWish/Filemoon: el HLS vive en CDNs que ROTAN
-    // (acek-cdn.com, dramiyos-cdn.com, kerapoxy, ...) y por eso no se puede
-    // fiar del hostname. Firma ESTRUCTURAL verificada en vivo: la ruta siempre
-    // lleva /hls2/, /hls3/, /hls4/ ... y el sufijo _,l,n,h,.urlset con
-    // h=1080p (1920x1080 real) / n=720p (1704x720 real) / l=480p.
     if (u.indexOf("/hls") !== -1) return true;
-    // Nombres de host conocidos de la familia (embeds, no CDNs).
     return u.indexOf("vidhide") !== -1 || u.indexOf("minochinos") !== -1 ||
         u.indexOf("morencius") !== -1 || u.indexOf("callistanise") !== -1 ||
         u.indexOf("streamwish") !== -1 || u.indexOf("hlswish") !== -1 ||
@@ -572,7 +790,8 @@ function isVswFamilyHost(u) {
         u.indexOf("hglink") !== -1 || u.indexOf("hgcloud") !== -1 ||
         u.indexOf("strwish") !== -1 || u.indexOf("hanerix") !== -1 ||
         u.indexOf("vibuxer") !== -1 || u.indexOf("filemoon") !== -1 ||
-        u.indexOf("moonplayer") !== -1 || u.indexOf("acek-cdn") !== -1;
+        u.indexOf("moonplayer") !== -1 || u.indexOf("acek-cdn") !== -1 ||
+        u.indexOf("latencywriter") !== -1;
 }
 
 function detectQualityFromUrl(url) {
@@ -584,12 +803,10 @@ function detectQualityFromUrl(url) {
         if (m) {
             var tags = m[1].split(",");
             if (isVswFamilyHost(u)) {
-                // Mapa de la familia: x/o/h = 1080p, n = 720p, l = 480p
                 if (tags.indexOf("x") !== -1 || tags.indexOf("o") !== -1 || tags.indexOf("h") !== -1) return "1080p";
                 if (tags.indexOf("n") !== -1) return "720p";
                 if (tags.indexOf("l") !== -1) return "480p";
             }
-            // Mapa generico fuera de familia
             if (tags.indexOf("x") !== -1 || tags.indexOf("o") !== -1 || tags.indexOf("fhd") !== -1) return "1080p";
             if (tags.indexOf("h") !== -1 || tags.indexOf("hd") !== -1) return "720p";
             if (tags.indexOf("n") !== -1 || tags.indexOf("sd") !== -1) return "480p";
@@ -605,47 +822,107 @@ function detectQualityFromUrl(url) {
     return null;
 }
 
-function probeM3u8Quality(m3u8Url, headers, defaultQuality) {
+// Devuelve { quality, alive }:
+//   alive=true  -> master 200 con #EXTM3U en <=2 intentos (calidad real si hay RESOLUTION)
+//   alive=false -> muerto (502 consistente, o 200 con cuerpo que no es HLS)
+//   alive=2     -> incierto (timeout/sin respuesta en ambos intentos)
+function verifyM3u8(m3u8Url, headers, defaultQuality) {
     var fallback = defaultQuality || "720p";
+    if (!m3u8Url) return Promise.resolve({ quality: fallback, alive: false });
+
+    var attemptHeaders = headers || { "User-Agent": USER_AGENT };
     var fastQ = detectQualityFromUrl(m3u8Url);
-    if (fastQ) return Promise.resolve(fastQ);
+    var isHlsUrl = m3u8Url.indexOf(".m3u8") !== -1 || m3u8Url.indexOf(".urlset") !== -1;
+    if (!isHlsUrl) {
+        // mp4 u otro formato directo: probe con Range (no bajar el archivo entero).
+        var rangeHeaders = { "User-Agent": USER_AGENT, "Range": "bytes=0-4095" };
+        if (attemptHeaders && attemptHeaders["User-Agent"]) rangeHeaders["User-Agent"] = attemptHeaders["User-Agent"];
+        if (attemptHeaders && attemptHeaders["Referer"]) rangeHeaders["Referer"] = attemptHeaders["Referer"];
+        return fetchWithTimeout(m3u8Url, {
+            headers: rangeHeaders, redirect: "follow"
+        }, 2500)
+        .then(function(res) {
+            if (res && res.ok) return { quality: fastQ || fallback, alive: true };
+            if (res && res.status >= 500) return { quality: fastQ || fallback, alive: false };
+            return { quality: fastQ || fallback, alive: 2 };
+        })
+        .catch(function() { return { quality: fastQ || fallback, alive: 2 }; });
+    }
 
-    if (!m3u8Url || m3u8Url.indexOf(".m3u8") === -1) return Promise.resolve(fallback);
+    function attempt() {
+        return fetchWithTimeout(m3u8Url, {
+            headers: attemptHeaders, redirect: "follow"
+        }, 2500)
+        .then(function(res) {
+            if (!res) return { kind: "timeout" };
+            if (res.status >= 500) return { kind: "server", status: res.status };
+            if (!res.ok) return { kind: "client", status: res.status };
+            return textWithTimeout(res, 2500).then(function(text) {
+                if (!text) return { kind: "timeout" };
+                if (text.indexOf("#EXTM3U") === -1 && text.indexOf("#EXT-X") === -1) {
+                    return { kind: "nothls" };
+                }
+                var maxW = 0, maxH = 0;
+                var resRegex = /RESOLUTION=(\d+)x(\d+)/gi;
+                var match;
+                while ((match = resRegex.exec(text)) !== null) {
+                    var w = parseInt(match[1], 10);
+                    var h = parseInt(match[2], 10);
+                    if (w > maxW) maxW = w;
+                    if (h > maxH) maxH = h;
+                }
+                var q = fallback;
+                if (maxW >= 3840 || maxH >= 2160) q = "4K";
+                else if (maxW >= 1920 || maxH >= 1080) q = "1080p";
+                else if (maxW >= 1280 || maxH >= 720) q = "720p";
+                else if (maxW >= 854 || maxH >= 480) q = "480p";
+                return { kind: "ok", quality: q };
+            });
+        })
+        .catch(function() { return { kind: "timeout" }; });
+    }
 
-    return fetchWithTimeout(m3u8Url, {
-        headers: headers || { "User-Agent": USER_AGENT },
-        redirect: "follow"
-    }, 2500)
-    .then(function(res) {
-        if (!res || !res.ok) return fallback;
-        return textWithTimeout(res, 2500);
-    })
-    .then(function(text) {
-        if (!text || text.indexOf("#EXT-X-STREAM-INF") === -1) {
-            if (text && text.indexOf("#EXTM3U") !== -1) return fallback;
-            return fallback;
+    function classify(first) {
+        if (first.kind === "ok") {
+            // Regla 7: la RESOLUTION del master manda; si no viene, usa el tag de URL.
+            return Promise.resolve({ quality: first.quality || fastQ || fallback, alive: true });
         }
-        var maxW = 0, maxH = 0;
-        var resRegex = /RESOLUTION=(\d+)x(\d+)/gi;
-        var match;
-        while ((match = resRegex.exec(text)) !== null) {
-            var w = parseInt(match[1], 10);
-            var h = parseInt(match[2], 10);
-            if (w > maxW) maxW = w;
-            if (h > maxH) maxH = h;
+        // Sin presupuesto para segundo intento (TV con CDN colgado en OkHttp):
+        // decidir con lo que haya. 502/nothls/client = muerto; timeout = incierto.
+        if (tvRemaining() < 4000) {
+            if (first.kind === "server" || first.kind === "nothls" || first.kind === "client") {
+                logDiag("m3u8 muerto sin reintento (" + first.kind + "): " + m3u8Url.split("?")[0]);
+                return Promise.resolve({ quality: fastQ || fallback, alive: false });
+            }
+            logDiag("m3u8 incierto sin reintento (presupuesto bajo): " + m3u8Url.split("?")[0]);
+            return Promise.resolve({ quality: fastQ || fallback, alive: 2 });
         }
-        // Evaluar ANCHO Y ALTO: 1920x804 panoramico = 1080p (Regla 7)
-        if (maxW >= 3840 || maxH >= 2160) return "4K";
-        if (maxW >= 1920 || maxH >= 1080) return "1080p";
-        if (maxW >= 1280 || maxH >= 720) return "720p";
-        if (maxW >= 854 || maxH >= 480) return "480p";
-        return fallback;
-    })
-    .catch(function() { return fallback; });
+        // Primer intento fallo: segundo intento para descartar parpadeos.
+        return attempt().then(function(second) {
+            if (second.kind === "ok") {
+                return { quality: second.quality || fastQ || fallback, alive: true };
+            }
+            if (first.kind === "server" || second.kind === "server" || first.kind === "nothls" || second.kind === "nothls") {
+                // 502/5xx o HTML que no es HLS: nodo roto confirmado.
+                logDiag("m3u8 muerto (" + first.kind + "/" + second.kind + "): " + m3u8Url.split("?")[0]);
+                return { quality: fastQ || fallback, alive: false };
+            }
+            if (first.kind === "client" || second.kind === "client") {
+                // 403/404/410: el enlace ya no vale. Muerto tambien.
+                logDiag("m3u8 rechazado (" + first.kind + " " + first.status + "/" + second.status + "): " + m3u8Url.split("?")[0]);
+                return { quality: fastQ || fallback, alive: false };
+            }
+            // Ambos timeout: incierto (podria ser la red del dispositivo).
+            logDiag("m3u8 sin respuesta (timeout x2): " + m3u8Url.split("?")[0]);
+            return { quality: fastQ || fallback, alive: 2 };
+        });
+    }
+
+    return attempt().then(classify);
 }
 
 // ==========================================
-// 6. RESOLVERS DE STREAMING ROBUSTOS
+// 7. RESOLVERS DE STREAMING ROBUSTOS
 // ==========================================
 
 function resolveVidHide(url) {
@@ -683,8 +960,9 @@ function resolveVidHide(url) {
                 else if (streamUrl.indexOf("/") === 0) streamUrl = host + streamUrl;
 
                 var hdrs = { "User-Agent": USER_AGENT, "Referer": finalUrl };
-                return probeM3u8Quality(streamUrl, hdrs).then(function(q) {
-                    return { url: streamUrl, quality: q || "720p", server: "VidHide", headers: hdrs };
+                return verifyM3u8(streamUrl, hdrs).then(function(v) {
+                    if (!v.alive) return null;
+                    return { url: streamUrl, quality: v.quality || "720p", server: "VidHide", headers: hdrs, alive: v.alive };
                 });
             }
             logDiag("vidhide: sin m3u8 en " + finalUrl + " (html " + (html ? html.length : 0) + "b)");
@@ -712,11 +990,6 @@ function extractStreamWishM3u8(html) {
 }
 
 function resolveStreamWish(url) {
-    // v2.0: playerwish.com esta MUERTO (timeout DNS verificado), la reescritura
-    // de la v1.1.1 mataba todos los streams StreamWish. Los dominios reales
-    // (hglink.to, streamwish.to, strwish.com, hanerix.com, hlswish.com,
-    // hgcloud.to) responden 200 hoy. Estrategia: URL ORIGINAL primero y una
-    // lista corta de espejos solo si la original falla (522/404/timeout).
     var targetUrl = url;
     if (targetUrl.indexOf("/f/") !== -1 || targetUrl.indexOf("/v/") !== -1) {
         targetUrl = targetUrl.replace("/f/", "/e/").replace("/v/", "/e/");
@@ -750,8 +1023,9 @@ function resolveStreamWish(url) {
                 if (streamUrl) {
                     if (streamUrl.indexOf("//") === 0) streamUrl = "https:" + streamUrl;
                     var hdrs = { "User-Agent": USER_AGENT, "Referer": finalUrl };
-                    return probeM3u8Quality(streamUrl, hdrs).then(function(q) {
-                        return { url: streamUrl, quality: q || "720p", server: "StreamWish", headers: hdrs };
+                    return verifyM3u8(streamUrl, hdrs).then(function(v) {
+                        if (!v.alive) return null;
+                        return { url: streamUrl, quality: v.quality || "720p", server: "StreamWish", headers: hdrs, alive: v.alive };
                     });
                 }
                 logDiag("streamwish: sin m3u8 en " + finalUrl + " (html " + (html ? html.length : 0) + "b)");
@@ -790,7 +1064,11 @@ function resolveMixdrop(url) {
         if (directMatch) {
             var finalUrl = directMatch[1];
             if (finalUrl.indexOf("//") === 0) finalUrl = "https:" + finalUrl;
-            return { url: finalUrl, quality: "720p", server: "Mixdrop", headers: { "User-Agent": USER_AGENT, "Referer": embedUrl } };
+            var hdrs = { "User-Agent": USER_AGENT, "Referer": embedUrl };
+            return verifyM3u8(finalUrl, hdrs, "720p").then(function(v) {
+                if (v.alive === false) return null;
+                return { url: finalUrl, quality: v.quality || "720p", server: "Mixdrop", headers: hdrs, alive: v.alive };
+            });
         }
         return null;
     })
@@ -809,10 +1087,10 @@ function resolveMp4upload(url) {
         if (unpacked) {
             var srcMatch = unpacked.match(/player\.src\(\s*\{[^{}]*src:\s*["']([^"']+\.mp4(?:\?[^"'\s\\]*)?)["']/i) ||
                            unpacked.match(/(?:src|file)\s*:\s*["'](https?:\/\/[^"'\s\\]+\.mp4(?:\?[^"'\s\\]*)?)["']/i);
-            if (srcMatch) return { url: srcMatch[1], quality: "720p", server: "MP4Upload", headers: { "User-Agent": USER_AGENT, "Referer": url } };
+            if (srcMatch) return { url: srcMatch[1], quality: "720p", server: "MP4Upload", headers: { "User-Agent": USER_AGENT, "Referer": url }, alive: true };
         }
         var directMatch = html.match(/https?:\/\/[a-zA-Z0-9.-]+\.mp4upload\.com(?::\d+)?\/[a-zA-Z0-9/._-]+\.mp4/i);
-        if (directMatch) return { url: directMatch[0], quality: "720p", server: "MP4Upload", headers: { "User-Agent": USER_AGENT, "Referer": url } };
+        if (directMatch) return { url: directMatch[0], quality: "720p", server: "MP4Upload", headers: { "User-Agent": USER_AGENT, "Referer": url }, alive: true };
         return null;
     })
     .catch(function() { return null; });
@@ -833,7 +1111,7 @@ function resolveStreamtape(url) {
             var p2 = (match[2] && match[3]) ? match[2].substring(parseInt(match[3], 10)) : (match[4] || "");
             var full = match[1] + p2;
             if (full.indexOf("//") === 0) full = "https:" + full;
-            return { url: full, quality: "720p", server: "Streamtape", headers: { "User-Agent": USER_AGENT, "Referer": targetUrl } };
+            return { url: full, quality: "720p", server: "Streamtape", headers: { "User-Agent": USER_AGENT, "Referer": targetUrl }, alive: true };
         }
         return null;
     })
@@ -859,8 +1137,9 @@ function resolveFilemoon(url) {
         }
         if (direct) {
             var hdrs = { "User-Agent": USER_AGENT, "Referer": url };
-            return probeM3u8Quality(direct[1], hdrs, "1080p").then(function(q) {
-                return { url: direct[1], quality: q || "1080p", server: "Filemoon", headers: hdrs };
+            return verifyM3u8(direct[1], hdrs, "1080p").then(function(v) {
+                if (!v.alive) return null;
+                return { url: direct[1], quality: v.quality || "1080p", server: "Filemoon", headers: hdrs, alive: v.alive };
             });
         }
         return null;
@@ -868,8 +1147,148 @@ function resolveFilemoon(url) {
     .catch(function() { return null; });
 }
 
-// Resolver generico para hosts desconocidos (voe, d-s.io, etc.).
-// Busca m3u8/mp4 tanto en el HTML crudo como en el packer desempaquetado.
+// ==========================================
+// 7b. RESOLVER VOE (NUEVO v2.1): JS-REDIRECT + GATE ALTCHA + BLOB
+// voe.sx/e/{id} -> pagina 755b con JS redirect al worker ->
+// gate "Confirm you're human" (ALTCHA PBKDF2/SHA-256) -> POST ->
+// player con blob JSON cifrado -> master.m3u8 real.
+// ==========================================
+
+function fetchText(url, referer, jar) {
+    var opts = { headers: { "User-Agent": USER_AGENT }, redirect: "follow" };
+    if (referer) opts.headers["Referer"] = referer;
+    var ck = cookieHeader(jar);
+    if (ck) opts.headers["Cookie"] = ck;
+    return fetchWithTimeout(url, opts, NETWORK_TIMEOUT).then(function(res) {
+        if (!res) return { text: null, res: null };
+        captureCookies(res, jar);
+        var st = res.status;
+        var okFlag = res.ok;
+        return textWithTimeout(res, NETWORK_TIMEOUT).then(function(t) {
+            return { text: t, res: res, status: st, ok: okFlag };
+        });
+    }).catch(function() { return { text: null, res: null }; });
+}
+
+function resolveVoe(embedUrl, langLabel) {
+    var jar = [];
+    var workerUrl = null;
+
+    // Paso 1: pagina del embed (voe.sx o espejo). Puede traer blob directo,
+    // un JS redirect al worker, o ya ser el player.
+    return fetchText(embedUrl, MIRROR_URL + "/", jar).then(function(step1) {
+        if (!step1.text) {
+            logDiag("voe: embed sin respuesta " + embedUrl);
+            return null;
+        }
+        var blobM = step1.text.match(/<script type="application\/json">\["([^"]+)"\]<\/script>/);
+        if (blobM) {
+            return { html: step1.text, blob: blobM[1], via: "directo" };
+        }
+        var jsRedir = step1.text.match(/window\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/i) ||
+                      step1.text.match(/window\.location\.replace\(\s*['"]([^'"]+)['"]/i);
+        if (!jsRedir || jsRedir[1].indexOf("http") !== 0) {
+            logDiag("voe: sin blob ni redirect conocido (html " + step1.text.length + "b)");
+            return null;
+        }
+        workerUrl = jsRedir[1];
+        return fetchText(workerUrl, embedUrl, jar).then(function(step2) {
+            if (!step2.text) {
+                logDiag("voe: worker sin respuesta");
+                return null;
+            }
+            var blobM2 = step2.text.match(/<script type="application\/json">\["([^"]+)"\]<\/script>/);
+            if (blobM2) {
+                return { html: step2.text, blob: blobM2[1], via: "worker-sin-gate" };
+            }
+            // Gate ALTCHA: _token + challenge url
+            var tokenM = step2.text.match(/name="_token"\s+value="([^"]+)"/);
+            var chUrlM = step2.text.match(/altcha-widget[^>]*challenge="([^"]+)"/) ||
+                         step2.text.match(/challenge=["']([^"']+)["'][^>]*altcha-widget/);
+            if (!tokenM || !chUrlM) {
+                logDiag("voe: worker sin blob ni gate ALTCHA (html " + step2.text.length + "b)");
+                return null;
+            }
+            if (tvRemaining() < VOE_MIN_REMAINING_MS) {
+                logDiag("voe: presupuesto bajo para el PoW ALTCHA, se omite");
+                return null;
+            }
+            return fetchText(chUrlM[1], workerUrl, jar).then(function(chRes) {
+                var params = null, signature = null;
+                try {
+                    var cj = JSON.parse(chRes.text || "{}");
+                    params = cj.parameters || null;
+                    signature = cj.signature || null;
+                } catch (eCh) {}
+                if (!params || !params.nonce || !params.salt) {
+                    logDiag("voe: challenge ALTCHA ilegible");
+                    return null;
+                }
+                logDiag("voe: resolviendo PoW ALTCHA (cost=" + params.cost + ", tope " + VOE_POW_DEADLINE_MS + "ms)...");
+                var sol = solvePbkdf2Altcha(params.nonce, params.salt, params.cost, VOE_POW_DEADLINE_MS);
+                if (sol === -1 || !sol) {
+                    logDiag("voe: PoW sin solucion dentro del tope de tiempo");
+                    return null;
+                }
+                logDiag("voe: PoW OK counter=" + sol.counter + " en " + sol.took + "ms");
+
+                var payload = encodeBytesToB64(stringToUtf8Bytes(JSON.stringify({
+                    challenge: { parameters: params, signature: signature },
+                    solution: { counter: sol.counter, derivedKey: sol.derivedKey, time: sol.took }
+                })));
+                var form = "_token=" + encodeURIComponent(tokenM[1]) + "&access=0&altcha=" + encodeURIComponent(payload);
+                var postOpts = {
+                    method: "POST",
+                    headers: {
+                        "User-Agent": USER_AGENT,
+                        "Referer": workerUrl,
+                        "Content-Type": "application/x-www-form-urlencoded"
+                    },
+                    body: form,
+                    redirect: "follow"
+                };
+                var ck = cookieHeader(jar);
+                if (ck) postOpts.headers["Cookie"] = ck;
+                if (tvRemaining() < 4000) {
+                    logDiag("voe: presupuesto agotado antes del POST");
+                    return null;
+                }
+                return fetchWithTimeout(workerUrl, postOpts, NETWORK_TIMEOUT).then(function(postRes) {
+                    if (!postRes || !postRes.ok) {
+                        logDiag("voe: POST del gate -> HTTP " + (postRes ? postRes.status : "null"));
+                        return null;
+                    }
+                    captureCookies(postRes, jar);
+                    return textWithTimeout(postRes, NETWORK_TIMEOUT).then(function(postHtml) {
+                        var blobM3 = (postHtml || "").match(/<script type="application\/json">\["([^"]+)"\]<\/script>/);
+                        if (!blobM3) {
+                            logDiag("voe: POST 200 pero sin blob de player (html " + (postHtml || "").length + "b)");
+                            return null;
+                        }
+                        return { html: postHtml, blob: blobM3[1], via: "gate-altcha" };
+                    });
+                }).catch(function() { return null; });
+            });
+        });
+    }).then(function(stage) {
+        if (!stage || !stage.blob) return null;
+        var configJson = decodeVoeBlob(stage.blob);
+        var source = voeSourceFromConfig(configJson);
+        if (!source) {
+            logDiag("voe: blob de " + (stage.blob.length) + "b sin source util (" + stage.via + ")");
+            return null;
+        }
+        if (source.indexOf("//") === 0) source = "https:" + source;
+        var hdrs = { "User-Agent": USER_AGENT, "Referer": workerUrl || embedUrl };
+        return verifyM3u8(source, hdrs).then(function(v) {
+            if (!v.alive) return null;
+            logDiag("voe [" + (langLabel || "?") + "] -> master real (" + stage.via + "): OK " + v.quality);
+            return { url: source, quality: v.quality || "720p", server: "Voe", headers: hdrs, alive: v.alive };
+        });
+    }).catch(function() { return null; });
+}
+
+// Resolver generico para hosts desconocidos (d-s.io, etc.).
 function resolveGenericEmbed(url) {
     return fetchWithTimeout(url, {
         headers: { "User-Agent": USER_AGENT, "Referer": MIRROR_URL + "/" },
@@ -885,15 +1304,20 @@ function resolveGenericEmbed(url) {
         var m3u8 = hay.match(/https?:\/\/[^"'\s<>\\]+\.m3u8[^"'\s<>\\]*/i);
         if (m3u8) {
             var hdrs = { "User-Agent": USER_AGENT, "Referer": url };
-            return probeM3u8Quality(m3u8[0], hdrs).then(function(q) {
-                return { url: m3u8[0], quality: q || "720p", server: hostTag, headers: hdrs };
+            return verifyM3u8(m3u8[0], hdrs).then(function(v) {
+                if (!v.alive) return null;
+                return { url: m3u8[0], quality: v.quality || "720p", server: hostTag, headers: hdrs, alive: v.alive };
             });
         }
 
         var mp4 = hay.match(/https?:\/\/[^"'\s<>\\]+\.mp4[^"'\s<>\\]*/i);
         if (mp4) {
             var q4 = detectQualityFromUrl(mp4[0]) || "720p";
-            return { url: mp4[0], quality: q4, server: hostTag, headers: { "User-Agent": USER_AGENT, "Referer": url } };
+            var hdrs4 = { "User-Agent": USER_AGENT, "Referer": url };
+            return verifyM3u8(mp4[0], hdrs4, q4).then(function(v) {
+                if (v.alive === false) return null;
+                return { url: mp4[0], quality: q4, server: hostTag, headers: hdrs4, alive: v.alive };
+            });
         }
         return null;
     })
@@ -905,6 +1329,9 @@ function dispatchResolver(url, serverName) {
     var u = url.toLowerCase();
     var sName = String(serverName || "").toLowerCase();
 
+    if (sName.indexOf("voe") !== -1 || u.indexOf("voe.sx") !== -1 || u.indexOf("voeun") !== -1) {
+        return resolveVoe(url, serverName);
+    }
     if (sName.indexOf("vidhide") !== -1 || u.indexOf("vidhide") !== -1 || u.indexOf("morencius") !== -1 || u.indexOf("minochinos") !== -1 || u.indexOf("callistanise") !== -1) {
         return resolveVidHide(url);
     }
@@ -915,20 +1342,14 @@ function dispatchResolver(url, serverName) {
     if (u.indexOf("mp4upload") !== -1) return resolveMp4upload(url);
     if (u.indexOf("streamtape") !== -1) return resolveStreamtape(url);
     if (u.indexOf("filemoon") !== -1 || u.indexOf("moonplayer") !== -1) return resolveFilemoon(url);
-    // Hosts de descarga directa: su HTML no contiene m3u8/mp4 de stream.
-    // Se saltan ANTES del intento generico para no gastar peticiones.
     if (u.indexOf("mediafire") !== -1 || u.indexOf("mega.nz") !== -1 || u.indexOf("mega.io") !== -1 || u.indexOf("1fichier") !== -1 || u.indexOf("pixeldrain") !== -1) {
         return Promise.resolve(null);
     }
-    // voe y cualquier host desconocido -> intento generico
     return resolveGenericEmbed(url);
 }
 
 // ==========================================
-// 7. TMDB METADATA
-// La v1.1.1 pedía /tv/../season/../episode/external_ids para el tt del
-// episodio, pero el mirror NO indexa por tt de episodio (404 verificado):
-// se elimina esa peticion y se usa siempre el tt de la SERIE.
+// 8. TMDB METADATA
 // ==========================================
 
 function getMediaData(tmdbId, mediaType) {
@@ -952,12 +1373,10 @@ function getMediaData(tmdbId, mediaType) {
 }
 
 // ==========================================
-// 8. OBTENER Y DESCIFRAR EMBEDS (MIRROR + EMBED69)
-// Dual: Modo LINK_CHALLENGE (sin PoW) / Modo POW_CHALLENGE (PoW + salt)
+// 9. OBTENER Y DESCIFRAR EMBEDS (MIRROR + EMBED69)
 // ==========================================
 
 function parseDataLinkTolerant(html) {
-    // Red de seguridad si el JSON viene con claves sin comillas u otro ruido.
     var files = [];
     var blockRe = /"video_language"\s*:\s*"([^"]+)"[\s\S]{0,400}?"sortedEmbeds"\s*:\s*\[([\s\S]*?)\]/g;
     var blockMatch;
@@ -1010,7 +1429,6 @@ function fetchAndDecryptUrl(targetUrl) {
         var aesKey = null;
         var mode = "LINK";
 
-        // Soporte Dual: Modo 1 (LINK_CHALLENGE sin PoW) / Modo 2 (POW_CHALLENGE)
         var linkC = html.match(/(?:const|let|var)\s+LINK_CHALLENGE\s*=\s*['"]([^'"]+)['"]/i);
         var linkS = html.match(/(?:const|let|var)\s+LINK_SALT\s*=\s*['"]([^'"]+)['"]/i);
 
@@ -1061,7 +1479,7 @@ function fetchAndDecryptUrl(targetUrl) {
 }
 
 // ==========================================
-// 9. FUNCION PRINCIPAL DE NUVIO (getStreams)
+// 10. FUNCION PRINCIPAL DE NUVIO (getStreams)
 // ==========================================
 
 function buildTargetKeys(media, isTv, s, e) {
@@ -1070,14 +1488,26 @@ function buildTargetKeys(media, isTv, s, e) {
         keys.push(media.imdbId);
         return keys;
     }
-    // Formato verificado del mirror: {imdbSerie}-SxEE con episodio a 2 digitos.
     keys.push(media.imdbId + "-" + s + "x" + pad2(e));
-    // Variantes toleradas por otros endpoints (embed69) por si el mirror falla.
     keys.push(media.imdbId + "-" + s + "x" + e);
-    // Ultimo recurso: clave plana de la serie (el mirror sirve su episodio por
-    // defecto; puede no coincidir con el pedido -> se avisa en el log).
     keys.push(media.imdbId);
     return keys;
+}
+
+// Orden final v2.1: vivos primero (por calidad), inciertos detras (por calidad),
+// desempate estable por orden de aparicion. Los muertos ya fueron descartados.
+function sortStreamsV21(streams, appearanceOrder) {
+    var qRank = { "4K": 5, "1080p": 4, "720p": 3, "480p": 2, "360p": 1 };
+    streams.sort(function(a, b) {
+        var va = a.alive === 2 ? 1 : 2;
+        var vb = b.alive === 2 ? 1 : 2;
+        if (va !== vb) return vb - va;
+        var ra = qRank[a.quality] || 0;
+        var rb = qRank[b.quality] || 0;
+        if (ra !== rb) return rb - ra;
+        return appearanceOrder.indexOf(a.url) - appearanceOrder.indexOf(b.url);
+    });
+    return streams;
 }
 
 function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
@@ -1096,9 +1526,6 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
         var targetKeys = buildTargetKeys(media, isTv, s, e);
         if (isTv) logDiag("claves TV: " + targetKeys.join(" , "));
 
-        // Orden de rutas: pelispedia/vidurl PRIMERO (200 con dataLink hoy),
-        // embed69 como respaldo por clave (403 WAF desde IPs de datacenter,
-        // pero puede servir desde IPs residenciales del usuario).
         var candidateUrls = [];
         for (var k = 0; k < targetKeys.length; k++) {
             candidateUrls.push(MIRROR_URL + "/vidurl/" + targetKeys[k] + "/");
@@ -1125,9 +1552,22 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
                 return [];
             }
 
-            logDiag("resolviendo " + embedsToResolve.length + " embeds en paralelo...");
+            // Separar voe del resto: voe es costoso (gate ALTCHA) y solo se
+            // intenta si NADA mas dio stream vivo.
+            var mainEmbeds = [];
+            var voeEmbeds = [];
+            for (var vi = 0; vi < embedsToResolve.length; vi++) {
+                var it = embedsToResolve[vi];
+                var isVoe = String(it.server || "").toLowerCase().indexOf("voe") !== -1 ||
+                            it.url.toLowerCase().indexOf("voe.") !== -1 ||
+                            it.url.toLowerCase().indexOf("voeun") !== -1;
+                if (isVoe) voeEmbeds.push(it);
+                else mainEmbeds.push(it);
+            }
 
-            var resolvePromises = embedsToResolve.map(function(item) {
+            logDiag("resolviendo " + mainEmbeds.length + " embeds principales en paralelo" + (voeEmbeds.length ? " (+" + voeEmbeds.length + " voe en reserva)" : "") + "...");
+
+            var resolvePromises = mainEmbeds.map(function(item) {
                 var urlLower = item.url.toLowerCase();
                 var sName = (item.server || "").toLowerCase();
                 var hostTag = urlLower.replace(/^https?:\/\//i, "").split("/")[0];
@@ -1136,7 +1576,7 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
                 return promise
                     .then(function(res) {
                         if (res && res.url) {
-                            logDiag("resolver " + (sName || hostTag) + " [" + item.lang + "] -> OK " + res.quality);
+                            logDiag("resolver " + (sName || hostTag) + " [" + item.lang + "] -> " + (res.alive === 2 ? "INCIERTO " : "OK ") + res.quality);
                             return {
                                 name: "SoloLatino",
                                 title: res.quality + " · " + res.server + " (" + item.lang + ")",
@@ -1145,7 +1585,8 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
                                 headers: res.headers || {
                                     "User-Agent": USER_AGENT,
                                     "Referer": item.url
-                                }
+                                },
+                                alive: res.alive === undefined ? true : res.alive
                             };
                         }
                         logDiag("resolver " + (sName || hostTag) + " [" + item.lang + "] -> SIN resultado");
@@ -1160,28 +1601,80 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
             return Promise.all(resolvePromises).then(function(results) {
                 var streams = [];
                 var seen = [];
+                var order = [];
+                var aliveCount = 0;
                 for (var i = 0; i < results.length; i++) {
                     if (results[i] && results[i].url && seen.indexOf(results[i].url) === -1) {
                         seen.push(results[i].url);
+                        order.push(results[i].url);
                         streams.push(results[i]);
+                        if (results[i].alive === true) aliveCount++;
                     }
                 }
 
-                // Mejor calidad primero; desempate estable por orden de aparicion
-                // (la estabilidad de sort no esta garantizada en QuickJS).
-                var qRank = { "4K": 5, "1080p": 4, "720p": 3, "480p": 2, "360p": 1 };
-                streams.sort(function(a, b) {
-                    var ra = qRank[a.quality] || 0;
-                    var rb = qRank[b.quality] || 0;
-                    if (ra !== rb) return rb - ra;
-                    return seen.indexOf(a.url) - seen.indexOf(b.url);
-                });
+                // Respaldo voe: solo si no hay ni un stream vivo y hay presupuesto.
+                if (aliveCount === 0 && voeEmbeds.length > 0 && tvRemaining() > VOE_MIN_REMAINING_MS) {
+                    logDiag("sin streams vivos de la ruta principal -> intentando respaldo voe (" + Math.min(voeEmbeds.length, 2) + " embeds)...");
+                    var voeTries = voeEmbeds.slice(0, 2);
+                    var chain = Promise.resolve(streams);
+                    for (var w = 0; w < voeTries.length; w++) {
+                        (function(voeItem) {
+                            chain = chain.then(function(cur) {
+                                var hayVivo = false;
+                                for (var z = 0; z < cur.length; z++) {
+                                    if (cur[z].alive === true) { hayVivo = true; break; }
+                                }
+                                if (hayVivo) return cur;
+                                if (tvRemaining() < VOE_MIN_REMAINING_MS) return cur;
+                                return dispatchResolver(voeItem.url, voeItem.server).then(function(res) {
+                                    if (res && res.url && seen.indexOf(res.url) === -1) {
+                                        logDiag("respaldo voe [" + voeItem.lang + "] -> " + (res.alive === 2 ? "INCIERTO " : "OK ") + res.quality);
+                                        seen.push(res.url);
+                                        order.push(res.url);
+                                        cur.push({
+                                            name: "SoloLatino",
+                                            title: res.quality + " \u00b7 " + res.server + " (" + voeItem.lang + ")",
+                                            url: res.url,
+                                            quality: res.quality,
+                                            headers: res.headers || { "User-Agent": USER_AGENT, "Referer": voeItem.url },
+                                            alive: res.alive === undefined ? true : res.alive
+                                        });
+                                    } else if (!res) {
+                                        logDiag("respaldo voe [" + voeItem.lang + "] -> SIN resultado");
+                                    }
+                                    return cur;
+                                }).catch(function() { return cur; });
+                            });
+                        })(voeTries[w]);
+                    }
+                    return chain.then(function(finalStreams) {
+                        return finishStreams(finalStreams, order);
+                    });
+                }
 
-                logDiag("total " + streams.length + " streams unicos de " + results.length + " resueltos");
-                return streams;
+                return finishStreams(streams, order);
             });
         });
     });
+}
+
+function finishStreams(streams, order) {
+    if (!streams.length) {
+        logDiag("total 0 streams (todo muerto o sin respuesta)");
+        return [];
+    }
+    sortStreamsV21(streams, order);
+    var aliveN = 0, uncertain = 0;
+    for (var i = 0; i < streams.length; i++) {
+        if (streams[i].alive === 2) uncertain++;
+        else aliveN++;
+    }
+    logDiag("total " + streams.length + " streams unicos (vivos=" + aliveN + ", inciertos=" + uncertain + ")");
+    // limpiar el campo interno alive antes de entregar al cliente
+    for (var j = 0; j < streams.length; j++) {
+        try { delete streams[j].alive; } catch (eD) { streams[j].alive = undefined; }
+    }
+    return streams;
 }
 
 // Contrato: getStreams SIEMPRE devuelve una Promesa que resuelve a un Array.
