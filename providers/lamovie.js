@@ -1,34 +1,32 @@
 /**
  * Provider: LaMovie (Películas en Español Latino y Dual)
- * Motor: FastApi v1 (lamovie.org) + Multi-Resolver (Vimeos, StreamWish, Filemoon)
+ * Motor: FastApi v1 (lamovie.org) + Multi-Resolver (Vimeos con gate pg_challenge, StreamWish, Filemoon)
  * Reglas Hermes: ES5 estricto, 100% Promesas, Zero-Dependencies, Fast Timeout (<= 2800ms)
  *
- * Cambios v2.3-NUVIOTV (2026-11) - capa runtime portada de jkanime v2.9 / sololatino v2.0:
- *  1) FIX CRITICO DE TV: el QuickJS de NuvioTV (dokar quickjs-kt + polyfill de
- *     PluginRuntime.kt) NO define setTimeout/clearTimeout. La v2.2 los usaba sin
- *     condition en fetchWithTimeout/textWithTimeout/jsonWithTimeout -> cada fetch
- *     rechazaba al instante y el provider devolvia [] SOLO en TV (en PC/Hermes
- *     funcionaba). Ahora HAS_TIMER detecta el runtime: con timer (Hermes movil /
- *     PC / Node) se conserva el timeout por llamada; sin timer (TV) fetch directo
- *     apoyado en el corte real de OkHttp (30s connect / 30s read).
- *  2) PRESUPUESTO GLOBAL Date.now() de 45s (el runtime mata el plugin a los 60s):
- *     cada fetch verifica tvRemaining() y se cancela con null si queda < 400ms.
- *  3) TIMEOUT TAMBIEN SOBRE EL CUERPO en las rutas sin timer (res.text()/res.json()
- *     colgados ya no congelan la cadena) y jsonWithTimeout aplicado al endpoint
- *     /wp-api/v1/player (antes usaba r.json() crudo).
- *  4) RESOLVER STREAMWISH CORREGIDO: la reescritura iba a hlswish.com, que da
- *     errores SSL (leccion jkanime/sololatino). Ahora reescribe a playerwish.com
- *     y reintenta con la URL original si no encuentra m3u8. Keywords ampliadas
- *     (strwish/flaswish/hglink/playerwish/vibuxer) en el dispatcher.
- *  5) DIAGNOSTICO: rastro por console.error (NuvioTV/FireOS silencia console.log)
- *     + dedupe final por URL exacta (Regla 8) + contrato garantizado: getStreams
- *     SIEMPRE devuelve una Promesa que resuelve a Array.
- *  6) LOGICA DE SCRAPING INTACTA (v2.2, probada en produccion): API wp-api/v1
- *     (search -> player?postId -> embeds), scoring (umbral 35, anio +20),
- *     resolver Vimeos (unpack Dean Edwards), mapa de calidad por tags .urlset
- *     propio de vimeos (h=720p verificado: 1720x720 real), probe RESOLUTION.
- *     NOTA: videoapp.zip es un wrapper firmado del mismo embed Vimeos -> se
- *     ignora (el dedupe evita duplicados).
+ * Cambios v2.4-NUVIOTV (2026-12) - FIX del gate pg_challenge de vimeos.net:
+ *  1) CAUSA RAIZ: desde 2026-12 vimeos.net ya NO entrega el player con un GET;
+ *     responde un formulario POST (op=embed, file_code, pg_challenge,
+ *     pg_credential, pg_context, pg_retry_ticket) que el navegador auto-envia.
+ *     El resolver v2.3 (GET solo) recibia ese formulario, no encontraba m3u8 y
+ *     devolvía null -> "no hay streams". Afecta a lamovie Y cinecalidad (mismo
+ *     servidor de embeds).
+ *  2) FLUJO NUEVO: GET -> extraer campos -> POST a la misma URL con
+ *     Content-Type: application/x-www-form-urlencoded y Origin: https://{host}
+ *     (sin Origin responde 403 "Video authorization unavailable", verificado).
+ *     La respuesta trae window.xvsPlayback = XVSPlaybackGuard.create({"url":
+ *     "https://sN.vimeos.net/...master.m3u8?...", "credential":"<64hex>"}).
+ *  3) HEADER OBLIGATORIO X-XVS-Playback: TODA petición HLS (master, variantes,
+ *     segmentos) exige "X-XVS-Playback: <credential>" (verificado: sin el header
+ *     -> 403 nginx; con él -> 200 #EXTM3U). El stream se entrega con ese header;
+ *     el Referer NO hace falta (CDN no lo valida).
+ *  4) CHEQUEO DE SALUD DEL MASTER con el credential (lección sololatino v2.1):
+ *     200 #EXTM3U -> vivo, calidad real desde RESOLUTION; 403/502 x2 -> descartado;
+ *     timeout x2 -> incierto, se conserva al final.
+ *  5) videoapp.zip (wrapper firmado del mismo embed) ahora SE RESUELVE como
+ *     respaldo: se extrae el código vimeos del iframe; si ya se resolvió el
+ *     embed directo se omite (dedupe por código, dos fases).
+ *  6) Runtime v2.3 intacto (HAS_TIMER, presupuesto 45s, timeout en cuerpo,
+ *     contrato Array, scoring umbral 35 + anio +20, dispatcher StreamWish/Filemoon).
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -43,7 +41,7 @@ var DEFAULT_HEADERS = {
     "Referer": BASE_URL + "/"
 };
 
-var LOG_TAG = "[LaMovie][v2.3]";
+var LOG_TAG = "[LaMovie][v2.4]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -277,43 +275,52 @@ function detectQualityFromUrl(url) {
     return null;
 }
 
-function probeM3u8Quality(m3u8Url, headers) {
+// Chequeo de salud del master (lección sololatino v2.1, aplicada al gate X-XVS):
+// 200 con playlist -> { alive, quality por RESOLUTION }; 403/502 x2 -> muerto;
+// red sin respuesta x2 -> incierto (se conserva al final).
+function probeM3u8Health(m3u8Url, headers) {
     var fastQ = detectQualityFromUrl(m3u8Url);
-    if (fastQ) return Promise.resolve(fastQ);
 
-    if (!m3u8Url || m3u8Url.indexOf(".m3u8") === -1) return Promise.resolve("720p");
+    function attempt(n) {
+        return fetchWithTimeout(m3u8Url, {
+            headers: headers,
+            redirect: "follow"
+        }, 2500)
+        .then(function(res) {
+            if (res && res.ok) {
+                return textWithTimeout(res, 2500).then(function(text) {
+                    if (!text) return { alive: true, uncertain: true, quality: fastQ || "720p" };
+                    if (text.indexOf("#EXTM3U") === -1 && text.indexOf("#EXTINF") === -1) {
+                        return { alive: false, quality: null };
+                    }
 
-    return fetchWithTimeout(m3u8Url, {
-        headers: headers || { "User-Agent": USER_AGENT },
-        redirect: "follow"
-    }, 2500)
-    .then(function(res) {
-        if (!res || !res.ok) return "720p";
-        return textWithTimeout(res, 3000);
-    })
-    .then(function(text) {
-        if (!text || text.indexOf("#EXT-X-STREAM-INF") === -1) {
-            if (m3u8Url.indexOf("1080") !== -1) return "1080p";
-            if (m3u8Url.indexOf("720") !== -1) return "720p";
-            return "720p";
-        }
+                    var maxH = 0;
+                    var resRegex = /RESOLUTION=\d+x(\d+)/gi;
+                    var match;
+                    while ((match = resRegex.exec(text)) !== null) {
+                        var h = parseInt(match[1], 10);
+                        if (h > maxH) maxH = h;
+                    }
+                    var q = fastQ;
+                    if (maxH >= 2160) q = "4K";
+                    else if (maxH >= 1080) q = "1080p";
+                    else if (maxH >= 720) q = "720p";
+                    else if (maxH >= 480) q = "480p";
+                    else if (!q) q = "720p";
+                    return { alive: true, quality: q };
+                });
+            }
+            if (res || n > 0) {
+                if (n > 0) return { alive: false, quality: null };
+                return attempt(n + 1);
+            }
+            if (n > 0) return { alive: true, uncertain: true, quality: fastQ || "720p" };
+            return attempt(n + 1);
+        });
+    }
 
-        var maxH = 0;
-        var resRegex = /RESOLUTION=\d+x(\d+)/gi;
-        var match;
-        while ((match = resRegex.exec(text)) !== null) {
-            var h = parseInt(match[1], 10);
-            if (h > maxH) maxH = h;
-        }
-
-        if (maxH >= 2160) return "4K";
-        if (maxH >= 1080) return "1080p";
-        if (maxH >= 720) return "720p";
-        if (maxH >= 480) return "480p";
-        return "720p";
-    })
-    .catch(function() {
-        return "720p";
+    return attempt(0).catch(function() {
+        return { alive: true, uncertain: true, quality: fastQ || "720p" };
     });
 }
 
@@ -321,42 +328,179 @@ function probeM3u8Quality(m3u8Url, headers) {
 // 4. RESOLVERS (v2.2 intacto + reescritura playerwish en StreamWish)
 // ==========================================
 
-function resolveVimeos(embedUrl) {
+function decodeEntities(str) {
+    if (!str) return "";
+    return str.replace(/&amp;/g, "&").replace(/&#0?39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+}
+
+function extractChallengeFields(html) {
+    var fields = [];
+    var re = /<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["'][^>]*>/gi;
+    var m;
+    while ((m = re.exec(html)) !== null) {
+        var name = m[1];
+        if (name === "op" || name === "file_code" || name.indexOf("pg_") === 0) {
+            fields.push({ name: name, value: decodeEntities(m[2]) });
+        }
+    }
+    return fields;
+}
+
+function encodeFormBody(fields) {
+    var parts = [];
+    for (var i = 0; i < fields.length; i++) {
+        parts.push(encodeURIComponent(fields[i].name) + "=" + encodeURIComponent(fields[i].value));
+    }
+    return parts.join("&");
+}
+
+function extractXvsGrant(html) {
+    // window.xvsPlayback = XVSPlaybackGuard.create({"url":"...master.m3u8?...","credential":"<64hex>",...})
+    var credMatch = html.match(/"credential"\s*:\s*"([0-9a-f]{64})"/i);
+    var urlMatch = html.match(/"url"\s*:\s*"(https:\/\/[^"]+\.m3u8[^"]*)"/i);
+    if (credMatch && urlMatch) {
+        return { url: urlMatch[1].replace(/\\/g, ""), credential: credMatch[1] };
+    }
+    return null;
+}
+
+function vimeosCodeOf(url) {
+    var cm = String(url || "").match(/embed-([a-z0-9]+)\.html/i);
+    return cm ? cm[1].toLowerCase() : "";
+}
+
+function streamKey(s) {
+    var u = s && s.url ? String(s.url) : "";
+    if (!u) return "";
+    if (u.indexOf("/hls2/") !== -1) {
+        // .../hls2/pg/03/00000/jxqkpu1eo9nb_,n,h,.urlset -> jxqkpu1eo9nb
+        var m = u.match(/\/([a-z0-9]+)_[a-z,]*\.urlset/i);
+        if (m) return "v:" + m[1].toLowerCase();
+    }
+    return u;
+}
+
+function resolveVimeos(embedUrl, refererUrl) {
     if (!embedUrl) return Promise.resolve(null);
     var targetUrl = embedUrl;
     if (targetUrl.indexOf("http") !== 0) {
         targetUrl = "https://vimeos.net/embed-" + embedUrl + ".html";
     }
+    var ref = refererUrl || BASE_URL + "/";
+
+    // Extraer host para el Origin obligatorio del POST
+    var hostMatch = targetUrl.match(/^https:\/\/([^\/~"']+)/i);
+    var origin = hostMatch ? "https://" + hostMatch[1] : "https://vimeos.net";
 
     return fetchWithTimeout(targetUrl, {
-        headers: { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" }
+        headers: { "User-Agent": USER_AGENT, "Referer": ref, "Accept": "text/html,*/*" }
     }, 2800)
-    .then(function(res) { return res ? textWithTimeout(res, 3000) : ""; })
-    .then(function(html) {
-        var streamUrl = null;
-        var unpacked = unpackJS(html);
-        if (unpacked) {
-            var m3u8Match = unpacked.match(/["']([^"']+\.m3u8[^"']*)['"]/i) ||
-                            unpacked.match(/(https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i);
-            if (m3u8Match) streamUrl = m3u8Match[1].replace(/\\/g, "");
-        }
-        if (!streamUrl) {
-            var direct = html.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
-            if (direct) streamUrl = direct[1].replace(/\\/g, "");
-        }
+    .then(function(res) { return res ? textWithTimeout(res, 2800) : null; })
+    .then(function(html1) {
+        if (!html1) return null;
 
-        if (streamUrl) {
-            var hdrs = { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" };
-            return probeM3u8Quality(streamUrl, hdrs).then(function(q) {
-                return {
-                    url: streamUrl,
-                    quality: q || "1080p",
-                    server: "Vimeos",
-                    headers: hdrs
-                };
+        // CASO A: gate pg_challenge (estado normal desde 2026-12)
+        if (html1.indexOf("pg_challenge") !== -1) {
+            var fields = extractChallengeFields(html1);
+            if (fields.length === 0) {
+                logDiag("vimeos: formulario pg sin campos");
+                return null;
+            }
+            return fetchWithTimeout(targetUrl, {
+                method: "POST",
+                headers: {
+                    "User-Agent": USER_AGENT,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": origin,
+                    "Referer": targetUrl,
+                    "Accept": "text/html,*/*"
+                },
+                body: encodeFormBody(fields)
+            }, 2800)
+            .then(function(res2) { return res2 ? textWithTimeout(res2, 2800) : null; })
+            .then(function(html2) {
+                if (!html2) {
+                    logDiag("vimeos: POST del gate sin respuesta");
+                    return null;
+                }
+                return finishVimeos(html2, ref);
             });
         }
-        return null;
+
+        // CASO B: player directo (si el gate se retira algún día) - lógica v2.3
+        return finishVimeos(html1, ref);
+    })
+    .catch(function() { return null; });
+}
+
+function finishVimeos(html, ref) {
+    var grant = extractXvsGrant(html);
+    if (grant) {
+        var hdrs = { "User-Agent": USER_AGENT, "X-XVS-Playback": grant.credential };
+        logDiag("vimeos: grant OK (" + grant.url.substring(0, 60) + "...)");
+        return probeM3u8Health(grant.url, hdrs).then(function(health) {
+            if (!health.alive) {
+                logDiag("vimeos: master muerto (403/502 x2), stream descartado");
+                return null;
+            }
+            return {
+                url: grant.url,
+                quality: health.quality || "720p",
+                server: "Vimeos",
+                headers: hdrs,
+                uncertain: !!health.uncertain
+            };
+        });
+    }
+
+    // Fallback: m3u8 empaquetado sin grant (player antiguo)
+    var streamUrl = null;
+    var unpacked = unpackJS(html);
+    if (unpacked) {
+        var m3u8Match = unpacked.match(/["']([^"']+\.m3u8[^"']*)['"]/i) ||
+                        unpacked.match(/(https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i);
+        if (m3u8Match) streamUrl = m3u8Match[1].replace(/\\/g, "");
+    }
+    if (!streamUrl) {
+        var direct = html.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
+        if (direct) streamUrl = direct[1].replace(/\\/g, "");
+    }
+
+    if (streamUrl) {
+        var hdrs2 = { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" };
+        logDiag("vimeos: m3u8 sin grant (player antiguo)");
+        return probeM3u8Health(streamUrl, hdrs2).then(function(health) {
+            if (!health.alive) return null;
+            return {
+                url: streamUrl,
+                quality: health.quality || "720p",
+                server: "Vimeos",
+                headers: hdrs2,
+                uncertain: !!health.uncertain
+            };
+        });
+    }
+
+    logDiag("vimeos: ni grant ni m3u8 en la respuesta");
+    return Promise.resolve(null);
+}
+
+// videoapp.zip = wrapper firmado (JWT) del mismo embed Vimeos: extraer el código
+// del iframe y resolver como embed vimeos normal (v2.4: antes se ignoraba).
+function resolveVideoapp(videoappUrl, refererUrl) {
+    return fetchWithTimeout(videoappUrl, {
+        headers: { "User-Agent": USER_AGENT, "Referer": refererUrl || BASE_URL + "/" }
+    }, 2800)
+    .then(function(res) { return res ? textWithTimeout(res, 2800) : null; })
+    .then(function(html) {
+        if (!html) return null;
+        var m = html.match(/https:\/\/vimeos[a-z0-9.-]*\.[a-z]{2,6}\/embed-([a-z0-9]+)\.html/i);
+        if (!m) {
+            logDiag("videoapp: sin embed vimeos en la página");
+            return null;
+        }
+        logDiag("videoapp: código vimeos " + m[1]);
+        return resolveVimeos("https://vimeos.net/embed-" + m[1] + ".html", refererUrl);
     })
     .catch(function() { return null; });
 }
@@ -424,14 +568,14 @@ function resolveFilemoon(url) {
         .catch(function() { return null; });
 }
 
-function dispatchResolver(rawUrl) {
+function dispatchResolver(rawUrl, refererUrl) {
     if (!rawUrl) return Promise.resolve(null);
     var u = rawUrl.toLowerCase();
     if (u.indexOf("videoapp.zip") !== -1) {
-        // Wrapper firmado del mismo embed Vimeos -> el dedupe lo cubre.
-        return Promise.resolve(null);
+        // Wrapper firmado del mismo embed Vimeos -> resolverlo como respaldo.
+        return resolveVideoapp(rawUrl, refererUrl);
     }
-    if (u.indexOf("vimeos.net") !== -1) return resolveVimeos(rawUrl);
+    if (u.indexOf("vimeos.") !== -1) return resolveVimeos(rawUrl, refererUrl);
     if (u.indexOf("hlswish") !== -1 || u.indexOf("streamwish") !== -1 ||
         u.indexOf("playerwish") !== -1 || u.indexOf("strwish") !== -1 ||
         u.indexOf("flaswish") !== -1 || u.indexOf("hglink") !== -1) {
@@ -524,36 +668,99 @@ function getStreamsInner(tmdbId, mediaType) {
                             }
                             logDiag("embeds: " + embeds.length);
 
-                            var promises = embeds.map(function(item) {
-                                var sUrl = item.url;
-                                var lang = item.lang || "Latino";
+                            var tasks = [];
+                            for (var ei = 0; ei < embeds.length; ei++) {
+                                var it = embeds[ei];
+                                if (it && it.url) {
+                                    tasks.push({ url: it.url, lang: it.lang || "Latino" });
+                                }
+                            }
+                            var referer = BASE_URL + "/";
 
-                                return dispatchResolver(sUrl).then(function(stream) {
-                                    if (stream && stream.url) {
-                                        logDiag("resolver -> OK " + stream.quality + " (" + lang + " · " + stream.server + ")");
-                                        return {
-                                            name: "LaMovie",
-                                            title: stream.quality + " · " + lang + " · " + stream.server,
-                                            quality: stream.quality,
-                                            url: stream.url,
-                                            headers: stream.headers || {
-                                                "User-Agent": USER_AGENT,
-                                                "Referer": BASE_URL + "/"
-                                            }
-                                        };
+                            // Dos fases: embeds directos primero; videoapp.zip solo si
+                            // su código vimeos no quedó ya resuelto (dedupe por código).
+                            var seenCodes = [];
+                            var direct = [];
+                            var wrapped = [];
+                            for (var t2 = 0; t2 < tasks.length; t2++) {
+                                var tk = tasks[t2];
+                                if (String(tk.url).toLowerCase().indexOf("videoapp.zip") !== -1) {
+                                    wrapped.push(tk);
+                                } else {
+                                    var c0 = vimeosCodeOf(tk.url);
+                                    if (c0) {
+                                        if (seenCodes.indexOf(c0) !== -1) {
+                                            logDiag("embed duplicado (" + c0 + "), se omite");
+                                            continue;
+                                        }
+                                        seenCodes.push(c0);
                                     }
-                                    logDiag("resolver -> SIN resultado (" + lang + ")");
-                                    return null;
-                                });
-                            });
+                                    direct.push(tk);
+                                }
+                            }
 
-                            return Promise.all(promises).then(function(results) {
+                            var phase1 = [];
+                            for (var d2 = 0; d2 < direct.length; d2++) {
+                                (function(task) {
+                                    phase1.push(
+                                        dispatchResolver(task.url, referer).then(function(stream) {
+                                            return { stream: stream, lang: task.lang };
+                                        })
+                                    );
+                                })(direct[d2]);
+                            }
+
+                            return Promise.all(phase1).then(function(results) {
+                                for (var r2 = 0; r2 < results.length; r2++) {
+                                    if (results[r2] && results[r2].stream && results[r2].stream.url) {
+                                        var k = streamKey(results[r2].stream);
+                                        if (k && k.indexOf("v:") === 0 && seenCodes.indexOf(k.substring(2)) === -1) {
+                                            seenCodes.push(k.substring(2));
+                                        }
+                                    }
+                                }
+
+                                var chain = Promise.resolve(results);
+                                for (var w2 = 0; w2 < wrapped.length; w2++) {
+                                    (function(task) {
+                                        chain = chain.then(function(acc) {
+                                            return dispatchResolver(task.url, referer).then(function(stream) {
+                                                if (stream && stream.url) {
+                                                    var k2 = streamKey(stream);
+                                                    var c2 = (k2 && k2.indexOf("v:") === 0) ? k2.substring(2) : "";
+                                                    if (c2 && seenCodes.indexOf(c2) !== -1) {
+                                                        logDiag("videoapp repite el embed " + c2 + ", se omite");
+                                                        return acc;
+                                                    }
+                                                    if (c2) seenCodes.push(c2);
+                                                    acc.push({ stream: stream, lang: task.lang });
+                                                }
+                                                return acc;
+                                            });
+                                        });
+                                    })(wrapped[w2]);
+                                }
+                                return chain;
+                            }).then(function(results) {
                                 var valid = [];
                                 var seen = [];
                                 for (var v = 0; v < results.length; v++) {
-                                    if (results[v] && results[v].url && seen.indexOf(results[v].url) === -1) {
-                                        seen.push(results[v].url);
-                                        valid.push(results[v]);
+                                    var st = results[v] && results[v].stream;
+                                    var lang = results[v] ? results[v].lang : "Latino";
+                                    if (st && st.url && seen.indexOf(st.url) === -1) {
+                                        seen.push(st.url);
+                                        logDiag("resolver -> OK " + st.quality + " (" + lang + " · " + st.server + ")");
+                                        valid.push({
+                                            name: "LaMovie",
+                                            title: st.quality + " · " + lang + " · " + st.server,
+                                            quality: st.quality,
+                                            url: st.url,
+                                            headers: st.headers || {
+                                                "User-Agent": USER_AGENT,
+                                                "Referer": BASE_URL + "/"
+                                            },
+                                            uncertain: st.uncertain
+                                        });
                                     }
                                 }
                                 logDiag("total " + valid.length + " streams de " + embeds.length + " embeds (" + Math.round(tvElapsed()) + "ms)");
