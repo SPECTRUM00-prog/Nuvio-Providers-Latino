@@ -23,8 +23,36 @@
  *     byte a byte contra PBKDF2 nativo) y el descifrado del blob del player
  *     (ROT13 -> delimitadores -> doble base64 con shift -3), extraido del loader
  *     real de voe. Cada embed voe revela su master.m3u8 real (latencywriter-uplink).
- *     Se intenta SOLO si la ruta principal no dio ni un stream vivo, con tope de
- *     tiempo por si el runtime es lento (QuickJS TV).
+ *     En v2.1 se intentaba solo si la ruta principal no dio ni un stream vivo;
+ *     v2.2 lo convierte en rescate por idioma (ver abajo).
+ *
+ * Cambios v2.2 (2026-12) - contra la "loteria de idiomas" del StreamWish:
+ *  Sintoma real (TV): del mismo titulo, una reproduction detecta StreamWish
+ *  (Subtitulado), otra (Castellano), y (Latino) casi nunca. Causas encontradas
+ *  con trazas reales (Rio tt1436562):
+ *  1) El dataLink SIEMPRE trae 1 embed por idioma y servidor (LAT/ESP/SUB x
+ *     vidhide/voe/streamwish). La loteria esta en la RESOLUCION: los nodos CDN
+ *     de vidhide (acek-cdn) mueren con 502 y los de streamwish (premilkyway,
+ *     cdn-centaurus) alternan 502 / timeout segun el idioma, de forma distinta
+ *     en cada peticion.
+ *  2) EL BUG PRINCIPAL: el respaldo voe (frecuentemente el unico Latino sano:
+ *     su master real vive en latencywriter-uplink, no en los nodos rotos) solo
+ *     se intentaba si NO habia ni un stream vivo de CUALQUIER idioma. Basta
+ *     con que el Subtitulado pasara el health-check para que el voe Latino
+ *     nunca se probara -> Latino "casi nunca". Ahora el rescate voe es POR
+ *     IDIOMA: se rescata todo idioma que quede sin stream verificado-vivo
+ *     (INCIERTO no cuenta como vivo), con prioridad Latino > Castellano >
+ *     Subtitulado y tope de 2 intentos para no reventar el presupuesto TV.
+ *  3) Cadena de espejos StreamWish ampliada (awish.pro, flaswish.com,
+ *     vibuxer.com, playerwish.com junto a strwish/streamwish.to/hanerix): los
+ *     452b de hglink/strwish son capricho por dominio y cada espejo vivo es
+ *     otra chance de master sano.
+ *  4) Un master INCIERTO (timeout x2) ya no corta la cadena de espejos: se
+ *     guarda como respaldo y se siguen probando candidatos; si otro espejo
+ *     entrega un master verificado-vivo, gana ese.
+ *  5) Desempate estable por idioma en el orden final: a igualdad de estado y
+ *     calidad, Latino va antes que Castellano y Castellano antes que
+ *     Subtitulado (es un plugin SoloLatino).
  *
  * Herencia v2.0 (se conserva):
  *  - CAPA RUNTIME ADAPTATIVA: QuickJS de NuvioTV no define setTimeout; HAS_TIMER
@@ -35,7 +63,7 @@
  *  - Orden de rutas pelispedia.mov/vidurl primero, embed69 de respaldo.
  *  - Claves TV {imdb}-SxEE con episodio a 2 digitos.
  *  - Dedupe por URL + descarga-skip para mediafire/mega/1fichier/pixeldrain.
- *  - Diagnostico por console.error con tag [SoloLatino][v2.1].
+ *  - Diagnostico por console.error con tag [SoloLatino][v2.2].
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -44,7 +72,7 @@ var MIRROR_URL = "https://pelispedia.mov";
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 var NETWORK_TIMEOUT = 2800;
 
-var LOG_TAG = "[SoloLatino][v2.1]";
+var LOG_TAG = "[SoloLatino][v2.2]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -56,12 +84,18 @@ var HAS_TIMER = (typeof setTimeout === "function");
 var GLOBAL_BUDGET_MS = 45000;
 var START_TS = 0;
 
-// Limites del respaldo voe (se intenta solo si no hay nada vivo):
-// - la cadena de fetches/poW/post cuesta ~5-8s; el PoW PBKDF2 cuesta por
-//   candidato ~20k compresiones sha256. 14s de tope cubre contadores bajos
-//   en QuickJS y casi todos los casos en V8/Hermes.
+// Limites del rescate voe (v2.2, por idioma):
+// - el PoW PBKDF2 cuesta ~20k compresiones sha256 por candidato; el contador
+//   necesario es aleatorio (media ~256, cola larga): un tope fijo corto mata
+//   intentos que a los 15-20s habrian convergido. Ahora el tope es ADAPTATIVO:
+//   se usa el presupuesto sobrante menos lo que necesita fetch+verify
+//   (VOE_POW_RESERVE_MS), con suelo 3s y techo VOE_POW_MAX_MS.
+// - VOE_MIN_REMAINING_MS es solo la puerta de entrada al rescate (con el tope
+//   adaptativo el presupuesto se protege solo).
 var VOE_POW_DEADLINE_MS = 14000;
-var VOE_MIN_REMAINING_MS = 18000;
+var VOE_POW_MAX_MS = 26000;
+var VOE_POW_RESERVE_MS = 7000;
+var VOE_MIN_REMAINING_MS = 12000;
 
 function tvNow() {
     try { return Date.now(); } catch (e2) { return 0; }
@@ -998,14 +1032,26 @@ function resolveStreamWish(url) {
     var idMatch = targetUrl.match(/\/(?:e|f|v)\/([a-zA-Z0-9]+)/);
     var mirrors = [];
     if (idMatch && targetUrl.indexOf("strwish.com") === -1) {
+        // v2.2: cadena ampliada. Los dominios de la familia streamwish rotan
+        // independientemente (hglink/strwish suelen servir la pagina-trampa de
+        // 452b mientras otros dominios del mismo ID entregan el player real).
         mirrors.push("https://strwish.com/e/" + idMatch[1]);
         mirrors.push("https://streamwish.to/e/" + idMatch[1]);
+        mirrors.push("https://awish.pro/e/" + idMatch[1]);
+        mirrors.push("https://flaswish.com/e/" + idMatch[1]);
         mirrors.push("https://hanerix.com/e/" + idMatch[1]);
+        mirrors.push("https://vibuxer.com/e/" + idMatch[1]);
+        mirrors.push("https://playerwish.com/e/" + idMatch[1]);
     }
 
+    // v2.2: un master INCIERTO (timeout x2) ya no corta la cadena. Se guarda
+    // como resultado de reserva y se siguen probando espejos; si otro espejo
+    // del mismo ID entrega un master verificado-vivo, gana ese.
+    var fallbackResult = null;
+
     function tryStreamWish(candidates, idx) {
-        if (idx >= candidates.length) return Promise.resolve(null);
-        if (tvRemaining() < 1500) return Promise.resolve(null);
+        if (idx >= candidates.length) return Promise.resolve(fallbackResult);
+        if (tvRemaining() < 1500) return Promise.resolve(fallbackResult);
         var curUrl = candidates[idx];
 
         return fetchWithTimeout(curUrl, {
@@ -1033,7 +1079,11 @@ function resolveStreamWish(url) {
             });
         })
         .then(function(result) {
-            if (result) return result;
+            if (result && result.alive === true) return result;
+            if (result && !fallbackResult) {
+                fallbackResult = result;
+                logDiag("streamwish: master incierto en " + curUrl.split("//")[1] + " (se prueban mas espejos)");
+            }
             return tryStreamWish(candidates, idx + 1);
         })
         .catch(function() { return tryStreamWish(candidates, idx + 1); });
@@ -1224,8 +1274,18 @@ function resolveVoe(embedUrl, langLabel) {
                     logDiag("voe: challenge ALTCHA ilegible");
                     return null;
                 }
-                logDiag("voe: resolviendo PoW ALTCHA (cost=" + params.cost + ", tope " + VOE_POW_DEADLINE_MS + "ms)...");
-                var sol = solvePbkdf2Altcha(params.nonce, params.salt, params.cost, VOE_POW_DEADLINE_MS);
+                // Tope adaptativo (v2.2): presupuesto sobrante menos lo que
+                // necesita el POST + master + verify tras el PoW. Suelo 3s,
+                // techo VOE_POW_MAX_MS. Sin presupuesto para el POST se aborta
+                // antes de quemar CPU (QuickJS bloquea el event loop en el PoW).
+                var powRestante = tvRemaining() - VOE_POW_RESERVE_MS;
+                if (powRestante < 3000) {
+                    logDiag("voe: presupuesto insuficiente para el PoW (quedan " + powRestante + "ms)");
+                    return null;
+                }
+                var powTope = powRestante > VOE_POW_MAX_MS ? VOE_POW_MAX_MS : powRestante;
+                logDiag("voe: resolviendo PoW ALTCHA (cost=" + params.cost + ", tope " + powTope + "ms)...");
+                var sol = solvePbkdf2Altcha(params.nonce, params.salt, params.cost, powTope);
                 if (sol === -1 || !sol) {
                     logDiag("voe: PoW sin solucion dentro del tope de tiempo");
                     return null;
@@ -1494,8 +1554,24 @@ function buildTargetKeys(media, isTv, s, e) {
     return keys;
 }
 
-// Orden final v2.1: vivos primero (por calidad), inciertos detras (por calidad),
-// desempate estable por orden de aparicion. Los muertos ya fueron descartados.
+// Orden final v2.2: vivos primero (por calidad), inciertos detras (por calidad),
+// desempate por idioma (Latino > Castellano > Subtitulado) y luego por orden de
+// aparicion. Los muertos ya fueron descartados.
+function langRankOf(stream) {
+    var t = stream && stream.title ? stream.title : "";
+    if (t.indexOf("(Latino)") !== -1) return 0;
+    if (t.indexOf("(Castellano)") !== -1) return 1;
+    if (t.indexOf("(Subtitulado)") !== -1) return 2;
+    return 3;
+}
+
+// Idioma declarado en el title "... (Latino)" -> "Latino" ("" si no trae).
+function langNameOf(stream) {
+    var t = stream && stream.title ? stream.title : "";
+    var m = t.match(/\(([^)]+)\)\s*$/);
+    return m ? m[1] : "";
+}
+
 function sortStreamsV21(streams, appearanceOrder) {
     var qRank = { "4K": 5, "1080p": 4, "720p": 3, "480p": 2, "360p": 1 };
     streams.sort(function(a, b) {
@@ -1505,6 +1581,9 @@ function sortStreamsV21(streams, appearanceOrder) {
         var ra = qRank[a.quality] || 0;
         var rb = qRank[b.quality] || 0;
         if (ra !== rb) return rb - ra;
+        var la = langRankOf(a);
+        var lb = langRankOf(b);
+        if (la !== lb) return la - lb;
         return appearanceOrder.indexOf(a.url) - appearanceOrder.indexOf(b.url);
     });
     return streams;
@@ -1612,23 +1691,61 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
                     }
                 }
 
-                // Respaldo voe: solo si no hay ni un stream vivo y hay presupuesto.
-                if (aliveCount === 0 && voeEmbeds.length > 0 && tvRemaining() > VOE_MIN_REMAINING_MS) {
-                    logDiag("sin streams vivos de la ruta principal -> intentando respaldo voe (" + Math.min(voeEmbeds.length, 2) + " embeds)...");
-                    var voeTries = voeEmbeds.slice(0, 2);
+                // Rescate voe POR IDIOMA (v2.2): el v2.1 solo tocaba voe si no
+                // habia ni un vivo de cualquier idioma; con un Subtitulado vivo
+                // el voe Latino (casi siempre el unico LATINO sano) quedaba sin
+                // probarse -> la "loteria de idiomas" del StreamWish. Ahora se
+                // rescata cada idioma sin stream verificado-vivo (INCIERTO no
+                // cuenta), prioridad Latino > Castellano > Subtitulado, tope 2
+                // intentos por presupuesto de TV.
+                var langVivos = {};
+                for (var lv = 0; lv < streams.length; lv++) {
+                    if (streams[lv].alive === true) {
+                        var nombreLang = langNameOf(streams[lv]);
+                        if (nombreLang) langVivos[nombreLang] = true;
+                    }
+                }
+                var langPrior = { "Latino": 0, "Castellano": 1, "Subtitulado": 2 };
+                var faltan = {};
+                for (var fb = 0; fb < voeEmbeds.length; fb++) {
+                    var lg = voeEmbeds[fb].lang || "VO";
+                    if (langVivos[lg]) continue;
+                    if (faltan[lg] === undefined) faltan[lg] = [];
+                    faltan[lg].push(voeEmbeds[fb]);
+                }
+                var faltanLangs = [];
+                for (var fk in faltan) {
+                    if (Object.prototype.hasOwnProperty.call(faltan, fk)) faltanLangs.push(fk);
+                }
+                faltanLangs.sort(function(a, b) {
+                    var pa = langPrior[a] === undefined ? 9 : langPrior[a];
+                    var pb = langPrior[b] === undefined ? 9 : langPrior[b];
+                    return pa - pb;
+                });
+
+                var voeTries = [];
+                for (var vt = 0; vt < faltanLangs.length && voeTries.length < 2; vt++) {
+                    voeTries.push(faltan[faltanLangs[vt]][0]);
+                }
+
+                if (voeTries.length > 0 && tvRemaining() > VOE_MIN_REMAINING_MS) {
+                    logDiag("rescate voe por idioma: sin vivo [" + faltanLangs.join(", ") + "] -> " + voeTries.length + " embeds...");
                     var chain = Promise.resolve(streams);
                     for (var w = 0; w < voeTries.length; w++) {
                         (function(voeItem) {
                             chain = chain.then(function(cur) {
-                                var hayVivo = false;
+                                var lg2 = voeItem.lang || "VO";
+                                var yaVivo = false;
                                 for (var z = 0; z < cur.length; z++) {
-                                    if (cur[z].alive === true) { hayVivo = true; break; }
+                                    if (cur[z].alive === true && langNameOf(cur[z]) === lg2) {
+                                        yaVivo = true; break;
+                                    }
                                 }
-                                if (hayVivo) return cur;
+                                if (yaVivo) return cur;
                                 if (tvRemaining() < VOE_MIN_REMAINING_MS) return cur;
                                 return dispatchResolver(voeItem.url, voeItem.server).then(function(res) {
                                     if (res && res.url && seen.indexOf(res.url) === -1) {
-                                        logDiag("respaldo voe [" + voeItem.lang + "] -> " + (res.alive === 2 ? "INCIERTO " : "OK ") + res.quality);
+                                        logDiag("rescate voe [" + voeItem.lang + "] -> " + (res.alive === 2 ? "INCIERTO " : "OK ") + res.quality);
                                         seen.push(res.url);
                                         order.push(res.url);
                                         cur.push({
@@ -1640,7 +1757,7 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
                                             alive: res.alive === undefined ? true : res.alive
                                         });
                                     } else if (!res) {
-                                        logDiag("respaldo voe [" + voeItem.lang + "] -> SIN resultado");
+                                        logDiag("rescate voe [" + voeItem.lang + "] -> SIN resultado");
                                     }
                                     return cur;
                                 }).catch(function() { return cur; });
