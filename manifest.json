@@ -1,12 +1,12 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.15.0",
+  "version": "2.16.0",
   "scrapers": [
     {
       "id": "cinecalidad",
       "name": "CineCalidad",
-      "description": "Películas y Series en Latino Full HD desde CineCalidad (Vimeos HLS + Magnets P2P Dual). Compatible NuvioTV QuickJS.",
-      "version": "2.4.0",
+      "description": "Películas y Series en Latino Full HD dual-site: cinecalidad.org (API wp-api/v1, catálogo nuevo, slug exacto por TMDB) + cinecalidad.am (respaldo online y magnets P2P Dual). v3.0: FIX del gate pg_challenge de vimeos.net (POST con Origin + header X-XVS-Playback verificado en master HLS), chequeo de salud del master (403/502 x2 descarta nodos muertos que dejaban a Nuvio en 'cargando buffer'), anti-matching por tokens (Rio ya no matchea 'Rio 2' ni 'diario de greg'), videoapp.zip deduplicado por código. Compatible NuvioTV QuickJS.",
+      "version": "3.0.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
@@ -38,8 +38,8 @@
     {
       "id": "lamovie",
       "name": "LaMovie",
-      "description": "Películas en Español Latino desde LaMovie (wp-api v1 + Vimeos HLS). Compatible NuvioTV QuickJS.",
-      "version": "2.3.0",
+      "description": "Películas en Español Latino desde LaMovie (wp-api v1 + Vimeos HLS). v2.4: FIX del gate pg_challenge de vimeos.net (POST con Origin + header X-XVS-Playback en el stream), health-check del master, videoapp.zip como respaldo deduplicado. Compatible NuvioTV QuickJS.",
+      "version": "2.4.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie"
@@ -53,8 +53,8 @@
     {
       "id": "sololatino",
       "name": "SoloLatino",
-      "description": "Películas y Series en Español Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe).",
-      "version": "1.4.0",
+      "description": "Películas y Series en Español Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe). v2.1: health-check del m3u8 (nodos 502/muertos descartados — causa de los 'se queda cargando' de Coraline/Rio en TV), orden verificado-primero, resolver Voe con gate ALTCHA PBKDF2 en ES5 puro.",
+      "version": "2.1.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
