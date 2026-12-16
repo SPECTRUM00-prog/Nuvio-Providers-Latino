@@ -1,47 +1,63 @@
 /**
- * Provider: Cinecalidad Oficial (www.cinecalidad.am)
+ * Provider: CineCalidad Dual-Site (cinecalidad.org nuevo + cinecalidad.am clásico)
  * Motor Híbrido:
- *   1. Streaming Online Directo: Vimeos (HLS 1080p / 720p dinámico)
- *   2. Streaming P2P / Torrents: Nuvio Engine / Stremio (Magnets Dual Latino 1080p / 720p)
+ *   1. Streaming Online Directo: Vimeos HLS (gate pg_challenge + header X-XVS-Playback)
+ *   2. Streaming P2P / Torrents: Nuvio Engine (Magnets Dual Latino 1080p / 720p desde .am)
  * Reglas Hermes: ES5 estricto, 100% Promesas, Zero-Dependencies, Fast Timeout (<= 2800ms)
  *
- * Cambios v2.4-NUVIOTV (2026-11) - capa runtime portada de jkanime v2.9 / sololatino v2.0:
- *  1) FIX CRITICO DE TV: el QuickJS de NuvioTV (dokar quickjs-kt + polyfill de
- *     PluginRuntime.kt) NO define setTimeout/clearTimeout. La v2.3 los usaba sin
- *     condition dentro de fetchWithTimeout -> el executor de la promesa lanzaba
- *     TypeError al instante, Promise.race rechazaba, el catch devolvia null para
- *     TODO fetch y getStreams devolvia [] SOLO en TV (en PC/Hermes funcionaba).
- *     Ahora HAS_TIMER detecta el runtime: si hay timer (Hermes movil / PC / Node)
- *     se conserva el timeout por llamada; si no hay (TV) fetch directo con el
- *     limite real de OkHttp (30s connect / 30s read).
- *  2) PRESUPUESTO GLOBAL Date.now() de 45s (el runtime mata el plugin a los 60s):
- *     cada fetch verifica tvRemaining() y se cancela con null si queda < 400ms,
- *     para que el provider devuelva lo que tenga en vez de morir con error.
- *  3) PUENTE __native_fetch (NuvioTV 1.1.1): fetch(url, options || {}) y
- *     try/catch sincrono: el puente puede rechazar opciones nulas o lanzar de
- *     forma sincrona, lo que cortaba la cadena completa en silencio.
- *  4) TIMEOUT TAMBIEN SOBRE EL CUERPO: textWithTimeout / jsonWithTimeout.
- *     Headers 200 con cuerpo colgado ya no congelan la cadena.
- *  5) CONTRATO GARANTIZADO: getStreams SIEMPRE devuelve una Promesa que resuelve
- *     a Array (try/catch sincrono + catch final); dedupe final por URL exacta.
- *  6) LOGICA DE SCRAPING INTACTA (v2.3, probada en produccion): busqueda /?s=,
- *     scoring de candidatos (umbral 35, anio +20), resolver Vimeos (unpack Dean
- *     Edwards + m3u8), torrents uTorrent (top 2, solo peliculas), deteccion de
- *     calidad por tags .urlset y probe RESOLUTION.
- *  7) SERIES CORREGIDAS (regresion del sitio, 2026-11): cinecalidad.am movio
- *     los episodios a /ver-el-episodio/{slug}-{s}x{e}/. La v2.3 construia
- *     {serie}-{s}x{e}/ sobre la URL de la serie y hoy responde 404 (verificado
- *     con The Last of Us). Ahora se extrae el enlace del episodio desde la
- *     pagina de la serie (match exacto -SxE, tolerando duplicados -SxE-2) y
- *     los embeds Vimeos se extraen de la pagina del episodio.
+ * Cambios v3.0-NUVIOTV (2026-12) - rediseño del sitio y nuevo gate de Vimeos:
+ *  1) NUEVO SITIO cinecalidad.org (React SPA + FastAPI wp-api/v1, catálogo más
+ *     actualizado; .am sigue vivo pero ya no recibe estrenos). Peliculas:
+ *     /single/movies?slug={titulo-limpio}-{anio} (determinista, verificado con
+ *     Río 2011 -> rio-2011 y Coraline 2009 -> coraline-y-la-puerta-secreta-2009);
+ *     si el slug falla, fallback /search?postType=movies&q={titulo recortado a 16
+ *     chars como hace la SPA} con scoring estricto (exacto 120 / prefijo+anio 100 /
+ *     todas-las-palabras+anio 110, resto rechazado: "rio" ya no matchea "Terror en
+ *     el rio (2025)"). Luego /player?postId={id}&demo=0 -> data.embeds[].
+ *  2) FIX CRITICO DEL GATE DE VIMEOS (la causa de "se queda cargando" en
+ *     cinecalidad, afecta a .am y .org por igual porque ambos usan vimeos.net):
+ *     desde 2026-12 el embed NO devuelve el player directamente; responde con un
+ *     formulario POST (op=embed, file_code, pg_challenge, pg_credential,
+ *     pg_context, pg_retry_ticket) que el navegador auto-envia. El resolver v2.4
+ *     (GET solo) recibia ese formulario, no encontraba m3u8 y devolvia null.
+ *     Ahora: GET -> extraer campos -> POST a la misma URL con
+ *     Content-Type: application/x-www-form-urlencoded y Origin: https://{host}
+ *     (verificado: sin Origin responde 403 "Video authorization unavailable").
+ *     La respuesta trae window.xvsPlayback = XVSPlaybackGuard.create({"url":
+ *     "https://sN.vimeos.net/...master.m3u8?...", "credential":"<64hex>"}).
+ *  3) HEADER OBLIGATORIO X-XVS-Playback (js/xvs-playback-guard-02p.js): TODA
+ *     peticion HLS (master, variantes, segmentos) exige el header
+ *     "X-XVS-Playback: <credential>". Verificado con curl: master sin el header
+ *     -> 403 nginx; con el header -> 200 #EXTM3U (2 variantes RESOLUTION 480/720).
+ *     El stream se entrega con headers {"X-XVS-Playback": cred, "User-Agent": UA};
+ *     el Referer NO hace falta (CDN no lo valida, verificado).
+ *  4) CHEQUEO DE SALUD DEL MASTER con el credential (leccion sololatino v2.1):
+ *     200 con #EXTM3U -> vivo, calidad real desde RESOLUTION; 403/502 dos veces ->
+ *     stream muerto descartado (antes entregaba URLs muertas y Nuvio quedaba en
+ *     "cargando buffer" para siempre); timeout dos veces -> incierto, se conserva
+ *     al final. videoapp.zip = wrapper firmado del MISMO embed Vimeos (JWT con
+ *     tmdb id verificado) -> se extrae el codigo vimeos del iframe y se resuelve
+ *     igual; dedupe por codigo evita resolver el mismo embed dos veces.
+ *  5) SERIES: .am sigue siendo la fuente online (ver-serie -> ver-el-episodio ->
+ *     vimeos, verificado The Last of Us 1x1). El player de episodios de .org solo
+ *     expone descargas con tokens hackstore cifrados (utorrent.com/?hackstore=...)
+ *     que no son reproducibles -> se omiten.
+ *  6) TORRENTS (.am, solo peliculas): ?download= sigue entregando magnet en la
+ *     respuesta (verificado Rio 2011 btih 944f2fa1 1080P-Dual). Se piden solo si
+ *     quedan > 8s de presupuesto.
+ *  7) Runtime v2.4 intacto: HAS_TIMER (QuickJS sin setTimeout), presupuesto global
+ *     45s, timeout tambien sobre el cuerpo, contrato garantizado (getStreams SIEMPRE
+ *     resuelve a Array), dedupe final por URL exacta.
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 var BASE_URL = "https://www.cinecalidad.am";
+var ORG_SITE = "https://cinecalidad.org";
+var ORG_API = ORG_SITE + "/wp-api/v1";
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 var NETWORK_TIMEOUT = 2800;
 
-var LOG_TAG = "[CineCalidad][v2.4]";
+var LOG_TAG = "[CineCalidad][v3.0]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -175,8 +191,14 @@ var DEFAULT_HEADERS = {
     "Referer": BASE_URL + "/"
 };
 
+var ORG_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Accept": "application/json, text/plain, */*",
+    "Referer": ORG_SITE + "/"
+};
+
 // ==========================================
-// 2. NORMALIZACIÓN Y SCORING (v2.3 intacto)
+// 2. NORMALIZACIÓN Y SCORING
 // ==========================================
 
 function cleanTitle(str) {
@@ -189,36 +211,137 @@ function cleanTitle(str) {
     return normalized
         .toLowerCase()
         .replace(/[^a-z0-9\s]+/g, " ")
+        // el HTML de .am concatena título+año+synopsis sin separador ("Río 22014Es
+        // una jungla..."): separar el año pegado a un dígito del título y los
+        // dígitos de las letras para tokenizar bien
+        .replace(/(\d)(19\d\d|20\d\d)(?!\d)/g, "$1 $2")
+        .replace(/(\d)([a-zA-Z])/g, "$1 $2")
+        .replace(/([a-zA-Z])(\d)/g, "$1 $2")
         .replace(/\s+/g, " ")
         .trim();
 }
 
+function slugifyTitle(str) {
+    var c = cleanTitle(str);
+    return c.replace(/\s+/g, "-");
+}
+
+// Scoring estricto para posts JSON de .org (title incluye "(anio)").
+// "rio" NO debe matchear "Terror en el rio (2025)": sin exacto/prefijo se exige anio.
+function scoreOrgPost(itemTitle, targetTitles, targetYear) {
+    if (!itemTitle) return 0;
+    var cTitle = cleanTitle(itemTitle);
+    if (!cTitle) return 0;
+    var best = 0;
+
+    for (var i = 0; i < targetTitles.length; i++) {
+        var t = cleanTitle(targetTitles[i]);
+        if (!t) continue;
+
+        if (cTitle === t) return 120;
+
+        if (cTitle.indexOf(t) === 0) {
+            // prefijo: exigir que el anio coincida (o que el candidato no traiga otro)
+            if (!targetYear || cTitle.indexOf(String(targetYear)) !== -1) {
+                best = Math.max(best, 100);
+            }
+            continue;
+        }
+
+        var words = t.split(/\s+/).filter(function(w) { return w.length > 2; });
+        if (words.length === 0) continue;
+        var matches = 0;
+        for (var j = 0; j < words.length; j++) {
+            if (cTitle.indexOf(words[j]) !== -1) matches++;
+        }
+        if (matches === words.length && targetYear && cTitle.indexOf(String(targetYear)) !== -1) {
+            best = Math.max(best, 110);
+        }
+    }
+    return best;
+}
+
+// ¿Sigue un número de secuela al título dentro de los tokens? ("rio" en
+// [ver,pelicula,rio,2] -> sí; "rio" en [rio,2011] -> no, es año)
+function hasSequelToken(tokens, t) {
+    var parts = t.split(" ");
+    var last = parts[parts.length - 1];
+    if (!last) return false;
+    for (var i = 0; i < tokens.length - 1; i++) {
+        if (tokens[i] === last) {
+            var nxt = tokens[i + 1];
+            if (nxt && /^\d{1,3}$/.test(nxt) && !/^(19|20)\d\d$/.test(nxt)) return true;
+        }
+    }
+    return false;
+}
+
+// Detectar secuela: el candidato empieza con el título y le sigue un número
+// NO anual (p.ej. objetivo "Rio" -> candidato "Rio 2"). Los años (2011) no cuentan.
+function isSequelMismatch(t, cTitle) {
+    if (!t || !cTitle || cTitle.indexOf(t) !== 0) return false;
+    var rest = cTitle.substring(t.length);
+    var m = rest.match(/^\s+(\d{1,3})(\s|$)/);
+    if (!m) return false;
+    var n = m[1];
+    if (/^(19|20)\d\d$/.test(n)) return false;
+    return true;
+}
+
+// Guard combinado de secuela (tokens de URL/texto + prefijo del innerText)
+function isSequelHit(t, urlTokens, textTokens, cleanInnerText) {
+    return isSequelMismatch(t, cleanInnerText) ||
+           hasSequelToken(urlTokens, t) ||
+           hasSequelToken(textTokens, t);
+}
+
+// Scoring para anclas HTML de .am (URL + innerText) - versión v3.0 con tokens:
+// "rio" ya no matchea "el-dia-rio-de-greg" (indexOf) ni "Rio 2" (secuela);
+// las palabras deben aparecer como tokens completos.
 function scoreCandidate(candidateUrl, candidateText, targetTitles, targetYear) {
     var cleanUrlText = cleanTitle(candidateUrl.replace(BASE_URL, "").replace(/\//g, " "));
     var cleanInnerText = cleanTitle(candidateText || "");
+    var urlTokens = cleanUrlText.split(" ");
+    var textTokens = cleanInnerText.split(" ");
     var score = 0;
 
     for (var i = 0; i < targetTitles.length; i++) {
         var t = cleanTitle(targetTitles[i]);
         if (!t) continue;
 
-        if (cleanUrlText.indexOf(t) !== -1 || cleanInnerText.indexOf(t) === 0) {
-            score = Math.max(score, 100);
-            continue;
-        }
+        var titleScore = 0;
 
-        var words = t.split(/\s+/).filter(function(w) { return w.length > 2; });
-        var matches = 0;
-        for (var j = 0; j < words.length; j++) {
-            if (cleanUrlText.indexOf(words[j]) !== -1 || cleanInnerText.indexOf(words[j]) !== -1) {
-                matches++;
+        if (cleanInnerText === t || cleanUrlText === t) {
+            titleScore = 120;
+        } else if (cleanInnerText.indexOf(t) === 0 && !isSequelMismatch(t, cleanInnerText)) {
+            titleScore = 100;
+        } else if (urlTokens.indexOf(t) !== -1 && !isSequelHit(t, urlTokens, textTokens, cleanInnerText)) {
+            titleScore = 100;
+        } else {
+            var words = t.split(/\s+/).filter(function(w) { return w.length > 2; });
+            var matches = 0;
+            for (var j = 0; j < words.length; j++) {
+                if (urlTokens.indexOf(words[j]) !== -1 || textTokens.indexOf(words[j]) !== -1) {
+                    matches++;
+                }
+            }
+            if (words.length > 0 && matches === words.length && !isSequelHit(t, urlTokens, textTokens, cleanInnerText)) {
+                titleScore = 90;
+            } else if (words.length > 1 && matches > 0) {
+                titleScore = (matches / words.length) * 60;
             }
         }
 
-        if (words.length > 0 && matches > 0) {
-            var ratio = (matches / words.length) * 80;
-            score = Math.max(score, ratio);
+        // Si el candidato declara un año distinto al objetivo -> descartar
+        // ("Rio 2 (2014)" para "Rio" 2011)
+        if (titleScore > 0 && targetYear) {
+            var years = (cleanInnerText + " " + cleanUrlText).match(/\b(?:19|20)\d\d\b/g);
+            if (years && years.length > 0 && years.indexOf(String(targetYear)) === -1) {
+                titleScore = 0;
+            }
         }
+
+        score = Math.max(score, titleScore);
     }
 
     if (score > 0 && targetYear) {
@@ -231,7 +354,7 @@ function scoreCandidate(candidateUrl, candidateText, targetTitles, targetYear) {
 }
 
 // ==========================================
-// 3. DESEMPAQUETADOR Y DETECCIÓN DE CALIDAD (v2.3 intacto)
+// 3. DESEMPAQUETADOR Y DETECCIÓN DE CALIDAD
 // ==========================================
 
 function unpackJS(packed) {
@@ -286,119 +409,471 @@ function detectQualityFromUrl(url) {
     return null;
 }
 
-function probeM3u8Quality(m3u8Url, headers) {
+// Chequeo de salud del master (lección sololatino v2.1):
+//  - 200 con playlist -> { alive: true,  quality: por RESOLUTION }
+//  - status !ok dos veces -> { alive: false } (stream muerto, se descarta)
+//  - red sin respuesta dos veces -> { alive: true, uncertain: true } (se conserva al final)
+function probeM3u8Health(m3u8Url, headers) {
     var fastQ = detectQualityFromUrl(m3u8Url);
-    if (fastQ) return Promise.resolve(fastQ);
 
-    if (!m3u8Url || m3u8Url.indexOf(".m3u8") === -1) return Promise.resolve("720p");
+    function attempt(n) {
+        return fetchWithTimeout(m3u8Url, {
+            headers: headers,
+            redirect: "follow"
+        }, 2500)
+        .then(function(res) {
+            if (res && res.ok) {
+                return textWithTimeout(res, 2500).then(function(text) {
+                    if (!text) return { alive: true, uncertain: true, quality: fastQ || "720p" };
+                    if (text.indexOf("#EXTM3U") === -1 && text.indexOf("#EXTINF") === -1) {
+                        return { alive: false, quality: null };
+                    }
 
-    return fetchWithTimeout(m3u8Url, {
-        headers: headers || { "User-Agent": USER_AGENT },
-        redirect: "follow"
-    }, 2500)
-    .then(function(res) {
-        if (!res || !res.ok) return "720p";
-        return textWithTimeout(res, 2500);
-    })
-    .then(function(text) {
-        if (!text || text.indexOf("#EXT-X-STREAM-INF") === -1) {
-            if (m3u8Url.indexOf("1080") !== -1) return "1080p";
-            if (m3u8Url.indexOf("720") !== -1) return "720p";
-            return "720p";
-        }
+                    var maxH = 0;
+                    var resRegex = /RESOLUTION=\d+x(\d+)/gi;
+                    var match;
+                    while ((match = resRegex.exec(text)) !== null) {
+                        var h = parseInt(match[1], 10);
+                        if (h > maxH) maxH = h;
+                    }
+                    var q = fastQ;
+                    if (maxH >= 2160) q = "4K";
+                    else if (maxH >= 1080) q = "1080p";
+                    else if (maxH >= 720) q = "720p";
+                    else if (maxH >= 480) q = "480p";
+                    else if (!q) q = "720p";
+                    return { alive: true, quality: q };
+                });
+            }
+            // !ok: reintentar una vez antes de declarar el nodo muerto
+            if (res || n > 0) {
+                if (n > 0) return { alive: false, quality: null };
+                return attempt(n + 1);
+            }
+            // res === null: red sin respuesta (timeout/corte). Reintento 1 vez.
+            if (n > 0) return { alive: true, uncertain: true, quality: fastQ || "720p" };
+            return attempt(n + 1);
+        });
+    }
 
-        var maxH = 0;
-        var resRegex = /RESOLUTION=\d+x(\d+)/gi;
-        var match;
-        while ((match = resRegex.exec(text)) !== null) {
-            var h = parseInt(match[1], 10);
-            if (h > maxH) maxH = h;
-        }
-
-        if (maxH >= 2160) return "4K";
-        if (maxH >= 1080) return "1080p";
-        if (maxH >= 720) return "720p";
-        if (maxH >= 480) return "480p";
-        return "720p";
-    })
-    .catch(function() {
-        return "720p";
+    return attempt(0).catch(function() {
+        return { alive: true, uncertain: true, quality: fastQ || "720p" };
     });
 }
 
 // ==========================================
-// 4. RESOLVER DE VIMEOS (STREAMING ONLINE) — v2.3 intacto
+// 4. RESOLVER VIMEOS v3 (gate pg_challenge + X-XVS-Playback)
 // ==========================================
 
-function resolveVimeos(embedUrl) {
+function decodeEntities(str) {
+    if (!str) return "";
+    return str.replace(/&amp;/g, "&").replace(/&#0?39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+}
+
+function extractChallengeFields(html) {
+    var fields = [];
+    var re = /<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["'][^>]*>/gi;
+    var m;
+    while ((m = re.exec(html)) !== null) {
+        var name = m[1];
+        if (name === "op" || name === "file_code" || name.indexOf("pg_") === 0) {
+            fields.push({ name: name, value: decodeEntities(m[2]) });
+        }
+    }
+    return fields;
+}
+
+function encodeFormBody(fields) {
+    var parts = [];
+    for (var i = 0; i < fields.length; i++) {
+        parts.push(encodeURIComponent(fields[i].name) + "=" + encodeURIComponent(fields[i].value));
+    }
+    return parts.join("&");
+}
+
+function extractXvsGrant(html) {
+    // window.xvsPlayback = XVSPlaybackGuard.create({"url":"...master.m3u8?...","credential":"<64hex>",...})
+    var credMatch = html.match(/"credential"\s*:\s*"([0-9a-f]{64})"/i);
+    var urlMatch = html.match(/"url"\s*:\s*"(https:\/\/[^"]+\.m3u8[^"]*)"/i);
+    if (credMatch && urlMatch) {
+        return { url: urlMatch[1].replace(/\\/g, ""), credential: credMatch[1] };
+    }
+    return null;
+}
+
+function resolveVimeos(embedUrl, refererUrl) {
     if (!embedUrl) return Promise.resolve(null);
     var targetUrl = embedUrl;
     if (targetUrl.indexOf("http") !== 0) {
         targetUrl = "https://vimeos.net/embed-" + embedUrl + ".html";
     }
+    var ref = refererUrl || BASE_URL + "/";
+
+    // Extraer host para el Origin obligatorio del POST
+    var hostMatch = targetUrl.match(/^https:\/\/([^\/"']+)/i);
+    var origin = hostMatch ? "https://" + hostMatch[1] : "https://vimeos.net";
 
     return fetchWithTimeout(targetUrl, {
-        headers: { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" }
+        headers: { "User-Agent": USER_AGENT, "Referer": ref, "Accept": "text/html,*/*" }
     }, 2800)
-    .then(function(res) { return res ? textWithTimeout(res, 2800) : ""; })
-    .then(function(html) {
-        var streamUrl = null;
-        var unpacked = unpackJS(html);
-        if (unpacked) {
-            var m3u8Match = unpacked.match(/["']([^"']+\.m3u8[^"']*)['"]/i) ||
-                            unpacked.match(/(https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i);
-            if (m3u8Match) streamUrl = m3u8Match[1].replace(/\\/g, "");
-        }
-        if (!streamUrl) {
-            var direct = html.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
-            if (direct) streamUrl = direct[1].replace(/\\/g, "");
-        }
+    .then(function(res) { return res ? textWithTimeout(res, 2800) : null; })
+    .then(function(html1) {
+        if (!html1) return null;
 
-        if (streamUrl) {
-            var hdrs = { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" };
-            return probeM3u8Quality(streamUrl, hdrs).then(function(q) {
-                return {
-                    url: streamUrl,
-                    quality: q || "1080p",
-                    server: "Vimeos",
-                    headers: hdrs
-                };
+        // CASO A: gate pg_challenge (estado normal desde 2026-12)
+        if (html1.indexOf("pg_challenge") !== -1) {
+            var fields = extractChallengeFields(html1);
+            if (fields.length === 0) {
+                logDiag("vimeos: formulario pg sin campos");
+                return null;
+            }
+            return fetchWithTimeout(targetUrl, {
+                method: "POST",
+                headers: {
+                    "User-Agent": USER_AGENT,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": origin,
+                    "Referer": targetUrl,
+                    "Accept": "text/html,*/*"
+                },
+                body: encodeFormBody(fields)
+            }, 2800)
+            .then(function(res2) { return res2 ? textWithTimeout(res2, 2800) : null; })
+            .then(function(html2) {
+                if (!html2) {
+                    logDiag("vimeos: POST del gate sin respuesta");
+                    return null;
+                }
+                return finishVimeos(html2, ref);
             });
         }
-        return null;
+
+        // CASO B: player directo (si el gate se retira algun dia) - lógica v2.4
+        return finishVimeos(html1, ref);
     })
     .catch(function() { return null; });
 }
 
-// ==========================================
-// 5. RESOLVER DE TORRENTS (P2P / MAGNETS) — v2.3 intacto
-// ==========================================
-
-function resolveTorrentMagnet(tItem, refererUrl) {
-    return fetchWithTimeout(tItem.url, {
-        headers: { "User-Agent": USER_AGENT, "Referer": refererUrl }
-    }, 2500)
-    .then(function(res) { return res ? textWithTimeout(res, 2500) : ""; })
-    .then(function(html) {
-        var magnetMatch = html.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]+[^"'\s<>]*/i);
-        if (magnetMatch) {
+function finishVimeos(html, ref) {
+    var grant = extractXvsGrant(html);
+    if (grant) {
+        var hdrs = { "User-Agent": USER_AGENT, "X-XVS-Playback": grant.credential };
+        logDiag("vimeos: grant OK (" + grant.url.substring(0, 60) + "...)");
+        return probeM3u8Health(grant.url, hdrs).then(function(health) {
+            if (!health.alive) {
+                logDiag("vimeos: master muerto (403/502 x2), stream descartado");
+                return null;
+            }
             return {
-                name: "CineCalidad",
-                title: tItem.quality + " · " + tItem.label + " · P2P",
-                quality: tItem.quality,
-                url: magnetMatch[0],
-                headers: {}
+                url: grant.url,
+                quality: health.quality || "720p",
+                server: "Vimeos",
+                headers: hdrs,
+                uncertain: !!health.uncertain
             };
+        });
+    }
+
+    // Fallback: m3u8 empaquetado sin grant (player antiguo)
+    var streamUrl = null;
+    var unpacked = unpackJS(html);
+    if (unpacked) {
+        var m3u8Match = unpacked.match(/["']([^"']+\.m3u8[^"']*)['"]/i) ||
+                        unpacked.match(/(https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)/i);
+        if (m3u8Match) streamUrl = m3u8Match[1].replace(/\\/g, "");
+    }
+    if (!streamUrl) {
+        var direct = html.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
+        if (direct) streamUrl = direct[1].replace(/\\/g, "");
+    }
+
+    if (streamUrl) {
+        var hdrs2 = { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" };
+        logDiag("vimeos: m3u8 sin grant (player antiguo)");
+        return probeM3u8Health(streamUrl, hdrs2).then(function(health) {
+            if (!health.alive) return null;
+            return {
+                url: streamUrl,
+                quality: health.quality || "720p",
+                server: "Vimeos",
+                headers: hdrs2,
+                uncertain: !!health.uncertain
+            };
+        });
+    }
+
+    logDiag("vimeos: ni grant ni m3u8 en la respuesta");
+    return Promise.resolve(null);
+}
+
+// videoapp.zip = wrapper firmado (JWT) del mismo embed Vimeos: extraer el código
+// del iframe y resolver como embed vimeos normal.
+function resolveVideoapp(videoappUrl, refererUrl) {
+    return fetchWithTimeout(videoappUrl, {
+        headers: { "User-Agent": USER_AGENT, "Referer": refererUrl || ORG_SITE + "/" }
+    }, 2800)
+    .then(function(res) { return res ? textWithTimeout(res, 2800) : null; })
+    .then(function(html) {
+        if (!html) return null;
+        var m = html.match(/https:\/\/vimeos[a-z0-9.-]*\.[a-z]{2,6}\/embed-([a-z0-9]+)\.html/i);
+        if (!m) {
+            logDiag("videoapp: sin embed vimeos en la página");
+            return null;
         }
-        return null;
+        logDiag("videoapp: código vimeos " + m[1]);
+        return resolveVimeos("https://vimeos.net/embed-" + m[1] + ".html", refererUrl);
     })
     .catch(function() { return null; });
 }
 
+function dispatchEmbed(rawUrl, refererUrl) {
+    if (!rawUrl) return Promise.resolve(null);
+    var u = rawUrl.toLowerCase();
+    if (u.indexOf("vimeos.") !== -1) return resolveVimeos(rawUrl, refererUrl);
+    if (u.indexOf("videoapp.zip") !== -1) return resolveVideoapp(rawUrl, refererUrl);
+    logDiag("embed sin resolver conocido: " + rawUrl);
+    return Promise.resolve(null);
+}
+
+function vimeosCodeOf(url) {
+    var cm = String(url || "").match(/embed-([a-z0-9]+)\.html/i);
+    return cm ? cm[1].toLowerCase() : "";
+}
+
+// Resolución de una lista de embeds en dos fases para no resolver el mismo
+// embed dos veces: videoapp.zip envuelve el MISMO embed vimeos que ya viene
+// directo en la lista, y solo se descubre tras descargar su página.
+//   fase 1: embeds directos (vimeos) en paralelo, dedupe por código
+//   fase 2: videoapp.zip en cadena, descartando los códigos ya resueltos
+// Cada tarea: { url, lang }. Devuelve [{ stream, lang }].
+function resolveEmbedTasks(tasks, refererUrl, tag) {
+    var direct = [];
+    var wrapped = [];
+    for (var i = 0; i < tasks.length; i++) {
+        var t = tasks[i];
+        if (!t || !t.url) continue;
+        if (String(t.url).toLowerCase().indexOf("videoapp.zip") !== -1) wrapped.push(t);
+        else direct.push(t);
+    }
+
+    var seenCodes = [];
+    var phase1 = [];
+    for (var d = 0; d < direct.length; d++) {
+        (function(task) {
+            var code = vimeosCodeOf(task.url);
+            if (code) {
+                if (seenCodes.indexOf(code) !== -1) {
+                    logDiag(tag + ": embed duplicado (" + code + "), se omite");
+                    return;
+                }
+                seenCodes.push(code);
+            }
+            phase1.push(
+                dispatchEmbed(task.url, refererUrl).then(function(stream) {
+                    return { stream: stream, lang: task.lang };
+                })
+            );
+        })(direct[d]);
+    }
+
+    return Promise.all(phase1).then(function(results) {
+        for (var r = 0; r < results.length; r++) {
+            if (results[r] && results[r].stream && results[r].stream.url) {
+                var k = streamKey(results[r].stream);
+                if (k && k.indexOf("v:") === 0) {
+                    var code2 = k.substring(2);
+                    if (seenCodes.indexOf(code2) === -1) seenCodes.push(code2);
+                }
+            }
+        }
+
+        var chain = Promise.resolve(results);
+        for (var w = 0; w < wrapped.length; w++) {
+            (function(task) {
+                chain = chain.then(function(acc) {
+                    return dispatchEmbed(task.url, refererUrl).then(function(stream) {
+                        if (stream && stream.url) {
+                            var k2 = streamKey(stream);
+                            var code3 = (k2 && k2.indexOf("v:") === 0) ? k2.substring(2) : "";
+                            if (code3 && seenCodes.indexOf(code3) !== -1) {
+                                logDiag(tag + ": videoapp repite el embed " + code3 + ", se omite");
+                                return acc;
+                            }
+                            if (code3) seenCodes.push(code3);
+                            acc.push({ stream: stream, lang: task.lang });
+                        }
+                        return acc;
+                    });
+                });
+            })(wrapped[w]);
+        }
+        return chain;
+    });
+}
+
+// =========================================================
+// 5. CINECALIDAD.ORG (FastAPI wp-api/v1): búsqueda por slug + player
+// =========================================================
+
+function orgGetJson(url) {
+    return fetchWithTimeout(url, { headers: ORG_HEADERS }, 2800)
+        .then(function(res) {
+            if (!res || !res.ok) return null;
+            return jsonWithTimeout(res, 2800);
+        })
+        .catch(function() { return null; });
+}
+
+function orgFindPost(titles, year, postType) {
+    // 1) Slug determinista con los primeros 2 títulos (título local + original)
+    var slugs = [];
+    for (var i = 0; i < titles.length && slugs.length < 2; i++) {
+        var s = slugifyTitle(titles[i]);
+        if (s && slugs.indexOf(s) === -1) slugs.push(s);
+    }
+
+    var chain = Promise.resolve(null);
+    var used = null;
+    for (var k = 0; k < slugs.length; k++) {
+        (function(slug) {
+            chain = chain.then(function(found) {
+                if (found || used) return found;
+                var url = ORG_API + "/single/" + postType + "?slug=" + encodeURIComponent(slug + "-" + year) + "&postType=" + postType;
+                return orgGetJson(url).then(function(json) {
+                    var data = json && json.data;
+                    if (data && data._id && data.title) {
+                        logDiag("org slug OK: " + slug + "-" + year + " -> " + data._id);
+                        used = slug;
+                        return data;
+                    }
+                    logDiag("org slug sin resultado: " + slug + "-" + year);
+                    return null;
+                });
+            });
+        })(slugs[k]);
+    }
+
+    // 2) Fallback búsqueda (q recortado a 16 chars como hace la SPA) + scoring estricto
+    chain = chain.then(function(found) {
+        if (found) return found;
+        var q = (cleanTitle(titles[0]) || "").substring(0, 16);
+        if (!q) return null;
+        var url = ORG_API + "/search?postType=" + postType + "&q=" + encodeURIComponent(q) + "&postsPerPage=20";
+        return orgGetJson(url).then(function(json) {
+            var posts = (json && json.data && json.data.posts) || [];
+            if (posts.length === 0) {
+                logDiag("org search sin posts");
+                return null;
+            }
+            var best = null, bestScore = 0;
+            for (var p = 0; p < posts.length; p++) {
+                var sc = scoreOrgPost(posts[p].title, titles, year);
+                if (sc > bestScore) { bestScore = sc; best = posts[p]; }
+            }
+            if (best && bestScore >= 100) {
+                logDiag("org search OK: " + best.title + " (score " + bestScore + ")");
+                return best;
+            }
+            logDiag("org search sin candidato >= 100");
+            return null;
+        });
+    });
+
+    return chain;
+}
+
+function orgCollectStreams(embeds, refererUrl) {
+    if (!embeds || embeds.length === 0) return Promise.resolve([]);
+
+    var tasks = [];
+    for (var i = 0; i < embeds.length; i++) {
+        var item = embeds[i];
+        var url = item && item.url;
+        if (!url || url.indexOf("hackstore=") !== -1) continue; // descargas cifradas: no reproducibles
+        var lang = (item.lang || "Latino");
+        tasks.push({ url: url, lang: lang });
+    }
+
+    return resolveEmbedTasks(tasks, refererUrl, "org").then(function(pairs) {
+        var valid = [];
+        for (var v = 0; v < pairs.length; v++) {
+            var st = pairs[v] && pairs[v].stream;
+            var l = pairs[v] ? pairs[v].lang : "Latino";
+            if (st && st.url) {
+                logDiag("org resolver OK " + st.quality + " (" + l + " · " + st.server + ")");
+                valid.push({
+                    name: "CineCalidad",
+                    title: st.quality + " · " + l + " · " + st.server,
+                    quality: st.quality,
+                    url: st.url,
+                    headers: st.headers,
+                    uncertain: st.uncertain
+                });
+            } else {
+                logDiag("org resolver SIN resultado (" + l + ")");
+            }
+        }
+        return valid;
+    });
+}
+
+function orgMovieStreams(titles, year) {
+    return orgFindPost(titles, year, "movies").then(function(post) {
+        if (!post || !post._id) {
+            logDiag("org: sin post de película");
+            return [];
+        }
+        return orgGetJson(ORG_API + "/player?postId=" + post._id + "&demo=0").then(function(json) {
+            var data = (json && json.data) || {};
+            var embeds = data.embeds || [];
+            logDiag("org player: " + embeds.length + " embeds");
+            return orgCollectStreams(embeds, ORG_SITE + "/");
+        });
+    });
+}
+
+function orgEpisodeStreams(titles, year, seasonNum, episodeNum) {
+    return orgFindPost(titles, year, "tvshows").then(function(post) {
+        if (!post || !post._id) {
+            logDiag("org: sin post de serie");
+            return [];
+        }
+        return orgGetJson(ORG_API + "/single/episodes/list?_id=" + post._id + "&season=" + seasonNum + "&page=1").then(function(json) {
+            var data = (json && json.data) || {};
+            var posts = data.posts || [];
+            var target = null;
+            for (var i = 0; i < posts.length; i++) {
+                var slug = posts[i].slug || "";
+                var m = slug.match(/episodio-(\d+)(?:-\d+)?$/);
+                if (m && parseInt(m[1], 10) === episodeNum) { target = posts[i]; break; }
+            }
+            if (!target && posts[episodeNum - 1]) target = posts[episodeNum - 1];
+            if (!target || !target._id) {
+                logDiag("org: episodio " + seasonNum + "x" + episodeNum + " no encontrado (" + posts.length + " eps)");
+                return [];
+            }
+            return orgGetJson(ORG_API + "/player?postId=" + target._id + "&demo=0&s=" + seasonNum + "&d=1&parentType=tvshows").then(function(json2) {
+                var data2 = (json2 && json2.data) || [];
+                var embeds = [];
+                if (data2 && data2.embeds) {
+                    embeds = data2.embeds;
+                } else if (data2 && data2.length) {
+                    // Esquema antiguo: lista de descargas hackstore -> no reproducibles
+                    for (var j = 0; j < data2.length; j++) {
+                        if (data2[j] && data2[j].url && String(data2[j].url).indexOf("hackstore=") === -1) {
+                            embeds.push(data2[j]);
+                        }
+                    }
+                }
+                logDiag("org ep player: " + embeds.length + " embeds online");
+                return orgCollectStreams(embeds, ORG_SITE + "/");
+            });
+        });
+    });
+}
+
 // ==========================================
-// 6. NAVEGACIÓN DE SERIES Y EXTRACCIÓN DE EMBEDS
-// cinecalidad.am movió los episodios a /ver-el-episodio/{slug}-{s}x{e}/:
-// la v2.3 construía {serie}-{s}x{e}/ sobre la URL de la serie y hoy responde 404.
+// 6. CINECALIDAD.AM (HTML clásico): embeds + torrents
 // ==========================================
 
 function scrapeEpisodeLink(pageHtml, s, e) {
@@ -426,39 +901,21 @@ function scrapeEpisodeLink(pageHtml, s, e) {
 function extractStreamsFromPage(pageHtml, refererUrl, allowTorrents) {
     if (!pageHtml) return Promise.resolve([]);
 
-    // 1. Extraer streaming online (Vimeos)
-    var onlinePromises = [];
-    var lRegex = /https?:\/\/[a-zA-Z0-9.-]*vimeos\.[a-z]{2,6}\/[^\s"'<>]+/gi;
+    // 1. Embeds online (vimeos / videoapp) con el nuevo resolver
+    var lRegex = /https?:\/\/[a-zA-Z0-9.-]*(?:vimeos|videoapp)\.[a-z]{2,6}\/[^\s"'<>]+/gi;
     var lm;
-    var vimeosUrls = [];
+    var embedUrls = [];
+    var tasks = [];
 
     while ((lm = lRegex.exec(pageHtml)) !== null) {
         var clk = lm[0].replace(/\\/g, "").replace(/&amp;/g, "&");
-        if (vimeosUrls.indexOf(clk) === -1) {
-            vimeosUrls.push(clk);
-            onlinePromises.push(
-                resolveVimeos(clk).then(function(stream) {
-                    if (stream && stream.url) {
-                        logDiag("resolver vimeos -> OK " + stream.quality);
-                        return {
-                            name: "CineCalidad",
-                            title: stream.quality + " · Latino · " + stream.server,
-                            quality: stream.quality,
-                            url: stream.url,
-                            headers: stream.headers || {
-                                "User-Agent": USER_AGENT,
-                                "Referer": BASE_URL + "/"
-                            }
-                        };
-                    }
-                    logDiag("resolver vimeos -> SIN resultado");
-                    return null;
-                })
-            );
+        if (embedUrls.indexOf(clk) === -1) {
+            embedUrls.push(clk);
+            tasks.push({ url: clk, lang: "Latino" });
         }
     }
 
-    // 2. Extraer Torrents Duales (uTorrent) solo para películas
+    // 2. Torrents Duales (uTorrent) solo para películas
     var torrentPromises = [];
     if (allowTorrents) {
         var tRegex = /<a[^>]+href=["']([^"']*\?download=[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
@@ -489,23 +946,186 @@ function extractStreamsFromPage(pageHtml, refererUrl, allowTorrents) {
     }
 
     // Resolver streams online y torrents en paralelo
-    return Promise.all(onlinePromises.concat(torrentPromises)).then(function(allResults) {
+    var onlineP = resolveEmbedTasks(tasks, refererUrl, "am").then(function(pairs) {
         var valid = [];
-        var seen = [];
-        for (var v = 0; v < allResults.length; v++) {
-            if (allResults[v] && allResults[v].url && seen.indexOf(allResults[v].url) === -1) {
-                seen.push(allResults[v].url);
-                valid.push(allResults[v]);
+        for (var v = 0; v < pairs.length; v++) {
+            var st = pairs[v] && pairs[v].stream;
+            if (st && st.url) {
+                logDiag("am resolver -> OK " + st.quality);
+                valid.push({
+                    name: "CineCalidad",
+                    title: st.quality + " · Latino · " + st.server,
+                    quality: st.quality,
+                    url: st.url,
+                    headers: st.headers,
+                    uncertain: st.uncertain
+                });
+            } else {
+                logDiag("am resolver -> SIN resultado");
             }
         }
-        logDiag("total " + valid.length + " streams de " + onlinePromises.length + " embeds vimeos + " + torrentPromises.length + " torrents (" + Math.round(tvElapsed()) + "ms)");
         return valid;
     });
+
+    return Promise.all([onlineP, Promise.all(torrentPromises)]).then(function(allResults) {
+        var online = allResults[0] || [];
+        var torrents = allResults[1] || [];
+        var valid = [];
+        var seen = [];
+        for (var v = 0; v < online.length; v++) {
+            if (online[v] && online[v].url) { valid.push(online[v]); seen.push(online[v].url); }
+        }
+        for (var w = 0; w < torrents.length; w++) {
+            if (torrents[w] && torrents[w].url && seen.indexOf(torrents[w].url) === -1) {
+                seen.push(torrents[w].url);
+                valid.push(torrents[w]);
+            }
+        }
+        logDiag("am total " + valid.length + " streams de " + tasks.length + " embeds + " + torrentPromises.length + " torrents (" + Math.round(tvElapsed()) + "ms)");
+        return valid;
+    });
+}
+
+function resolveTorrentMagnet(tItem, refererUrl) {
+    return fetchWithTimeout(tItem.url, {
+        headers: { "User-Agent": USER_AGENT, "Referer": refererUrl }
+    }, 2500)
+    .then(function(res) { return res ? textWithTimeout(res, 2500) : ""; })
+    .then(function(html) {
+        var magnetMatch = html.match(/magnet:\?xt=urn:btih:[a-zA-Z0-9]+[^"'\s<>]*/i);
+        if (magnetMatch) {
+            return {
+                name: "CineCalidad",
+                title: tItem.quality + " · " + tItem.label + " · P2P",
+                quality: tItem.quality,
+                url: magnetMatch[0],
+                headers: {}
+            };
+        }
+        return null;
+    })
+    .catch(function() { return null; });
+}
+
+// Búsqueda HTML en .am + resolución de la página objetivo (película o serie)
+function amFindPage(titles, year, isTv, seasonNum, episodeNum) {
+    var searchQuery = cleanTitle(titles[0]);
+    var searchUrl = BASE_URL + "/?s=" + encodeURIComponent(searchQuery);
+
+    return fetchWithTimeout(searchUrl, { headers: DEFAULT_HEADERS }, 2800)
+        .then(function(res) {
+            if (!res || !res.ok) return "";
+            return textWithTimeout(res, 2800);
+        })
+        .then(function(html) {
+            if (!html) {
+                logDiag("am: búsqueda sin respuesta");
+                return null;
+            }
+
+            // El mismo href puede aparecer dos veces (ancla solo-imagen con
+            // inner vacio + ancla con titulo/anio/synopsis). Agregar el innerText
+            // MAS LARGO por href antes de puntuar: la variante vacia pierde el
+            // anio y rompe el rechazo por anio (bug "Rio 1" -> rio-2).
+            var anchorTexts = {};
+            var anchorOrder = [];
+            var regex = /<a[^>]+href=["']([^"']*(?:ver-pelicula|ver-serie)\/[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi;
+            var m;
+
+            while ((m = regex.exec(html)) !== null) {
+                var href = m[1];
+                var innerText = m[2].replace(/<[^>]+>/g, "").trim();
+                if (!anchorTexts[href]) anchorOrder.push(href);
+                if (!anchorTexts[href] || innerText.length > anchorTexts[href].length) {
+                    anchorTexts[href] = innerText;
+                }
+            }
+
+            var candidates = [];
+            for (var ci = 0; ci < anchorOrder.length; ci++) {
+                var candUrl = anchorOrder[ci];
+                var candText = anchorTexts[candUrl];
+                var sc = scoreCandidate(candUrl, candText, titles, year);
+                if (sc >= 35) {
+                    candidates.push({ url: candUrl, score: sc });
+                }
+            }
+
+            if (candidates.length === 0) {
+                logDiag("am: sin candidatos en la búsqueda");
+                return null;
+            }
+
+            candidates.sort(function(a, b) { return b.score - a.score; });
+            var targetUrl = candidates[0].url;
+            logDiag("am: candidato " + targetUrl + " (score " + candidates[0].score + ", " + candidates.length + " candidatos)");
+
+            if (targetUrl.indexOf("http") !== 0) {
+                targetUrl = BASE_URL + (targetUrl.indexOf("/") === 0 ? "" : "/") + targetUrl;
+            }
+
+            return fetchWithTimeout(targetUrl, { headers: DEFAULT_HEADERS }, 2800)
+                .then(function(r) { return r ? textWithTimeout(r, 2800) : ""; })
+                .then(function(pageHtml) {
+                    if (!pageHtml) return null;
+                    if (!isTv) return { html: pageHtml, referer: targetUrl };
+
+                    // Series: el episodio vive en /ver-el-episodio/{slug}-{s}x{e}/
+                    var epUrl = scrapeEpisodeLink(pageHtml, seasonNum, episodeNum);
+                    if (!epUrl) {
+                        logDiag("am: sin enlace de episodio " + seasonNum + "x" + episodeNum);
+                        return { html: pageHtml, referer: targetUrl };
+                    }
+                    logDiag("am: episodio " + epUrl);
+                    return fetchWithTimeout(epUrl, { headers: DEFAULT_HEADERS }, 2800)
+                        .then(function(r2) { return r2 ? textWithTimeout(r2, 2800) : ""; })
+                        .then(function(epHtml) {
+                            return { html: epHtml || pageHtml, referer: epUrl };
+                        });
+                });
+        });
 }
 
 // ==========================================
 // 7. FUNCIÓN PRINCIPAL DE NUVIO (getStreams)
 // ==========================================
+
+// Clave de dedupe: por URL exacta, y para HLS de vimeos por código del archivo
+// (el mismo embed resuelto desde .org y .am produce URLs distintas pero el mismo
+// código de archivo, p.ej. jxqkpu1eo9nb)
+function streamKey(s) {
+    var u = s && s.url ? String(s.url) : "";
+    if (!u) return "";
+    if (u.indexOf("/hls2/") !== -1) {
+        // .../hls2/pg/03/00000/jxqkpu1eo9nb_,n,h,.urlset -> jxqkpu1eo9nb
+        // .../hls2/pg/00013/9luwprit14lz_,n,h,.urlset    -> 9luwprit14lz
+        var m = u.match(/\/([a-z0-9]+)_[a-z,]*\.urlset/i);
+        if (m) return "v:" + m[1].toLowerCase();
+    }
+    return u;
+}
+
+function mergeResults(lists) {
+    var valid = [];
+    var seen = [];
+    // Vivos verificados primero, inciertos después, torrents al final
+    var rank = function(s) { return (s.url && s.url.indexOf("magnet:") === 0) ? 2 : (s.uncertain ? 1 : 0); };
+    var all = [];
+    for (var i = 0; i < lists.length; i++) {
+        for (var j = 0; j < lists[i].length; j++) all.push(lists[i][j]);
+    }
+    all.sort(function(a, b) { return rank(a) - rank(b); });
+    for (var k = 0; k < all.length; k++) {
+        if (all[k] && all[k].url) {
+            var key = streamKey(all[k]);
+            if (seen.indexOf(key) === -1) {
+                seen.push(key);
+                valid.push(all[k]);
+            }
+        }
+    }
+    return valid;
+}
 
 function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
     var isTv = mediaType === "tv" || mediaType === "series";
@@ -537,72 +1157,57 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
                 }
             }
 
-            var searchQuery = cleanTitle(title || origTitle);
-            var searchUrl = BASE_URL + "/?s=" + encodeURIComponent(searchQuery);
-
-            return fetchWithTimeout(searchUrl, { headers: DEFAULT_HEADERS }, 2800)
-                .then(function(res) {
-                    if (!res || !res.ok) return "";
-                    return textWithTimeout(res, 2800);
-                })
-                .then(function(html) {
-                    if (!html) {
-                        logDiag("busqueda sin respuesta (" + Math.round(tvElapsed()) + "ms)");
-                        return [];
-                    }
-
-                    var candidates = [];
-                    var regex = /<a[^>]+href=["']([^"']*(?:ver-pelicula|ver-serie)\/[^"']*)["'][^>]*>([\s\S]*?)<\/a>/gi;
-                    var m;
-
-                    while ((m = regex.exec(html)) !== null) {
-                        var href = m[1];
-                        var innerText = m[2].replace(/<[^>]+>/g, "").trim();
-
-                        if (candidates.map(function(c) { return c.url; }).indexOf(href) === -1) {
-                            var sc = scoreCandidate(href, innerText, titles, year);
-                            if (sc >= 35) {
-                                candidates.push({ url: href, score: sc });
-                            }
+            // ---------- PELÍCULAS ----------
+            if (!isTv) {
+                // 1) cinecalidad.org (catálogo nuevo) -> embeds online
+                return orgMovieStreams(titles, year)
+                    .then(function(orgStreams) {
+                        if (orgStreams.length > 0) {
+                            logDiag("org: " + orgStreams.length + " streams online");
                         }
-                    }
-
-                    if (candidates.length === 0) {
-                        logDiag("sin candidatos en la busqueda");
-                        return [];
-                    }
-
-                    candidates.sort(function(a, b) { return b.score - a.score; });
-                    var targetUrl = candidates[0].url;
-                    logDiag("candidato: " + targetUrl + " (score " + candidates[0].score + ", " + candidates.length + " candidatos)");
-
-                    if (targetUrl.indexOf("http") !== 0) {
-                        targetUrl = BASE_URL + (targetUrl.indexOf("/") === 0 ? "" : "/") + targetUrl;
-                    }
-
-                    return fetchWithTimeout(targetUrl, { headers: DEFAULT_HEADERS }, 2800)
-                        .then(function(r) { return r ? textWithTimeout(r, 2800) : ""; })
-                        .then(function(pageHtml) {
-                            if (!pageHtml) return [];
-
-                            if (isTv) {
-                                // cinecalidad.am movió los episodios a /ver-el-episodio/{slug}-{s}x{e}/:
-                                // extraer el enlace desde la página de la serie y resolver ahí.
-                                var epUrl = scrapeEpisodeLink(pageHtml, s, e);
-                                if (epUrl) {
-                                    logDiag("episodio: " + epUrl);
-                                    return fetchWithTimeout(epUrl, { headers: DEFAULT_HEADERS }, 2800)
-                                        .then(function(r2) { return r2 ? textWithTimeout(r2, 2800) : ""; })
-                                        .then(function(epHtml) {
-                                            return extractStreamsFromPage(epHtml || pageHtml, targetUrl, false);
+                        // 2) torrents de .am (si el presupuesto lo permite)
+                        if (tvRemaining() > 8000) {
+                            return amFindPage(titles, year, false, s, e)
+                                .then(function(page) {
+                                    if (!page || !page.html) return orgStreams;
+                                    return extractStreamsFromPage(page.html, page.referer, true)
+                                        .then(function(amStreams) {
+                                            return mergeResults([orgStreams, amStreams]);
                                         });
-                                }
-                                logDiag("sin enlace de episodio en la página de serie; extrayendo embeds de la página de serie");
-                                return extractStreamsFromPage(pageHtml, targetUrl, false);
-                            }
+                                })
+                                .catch(function() { return orgStreams; });
+                        }
+                        return orgStreams;
+                    })
+                    .then(function(merged) {
+                        if (merged.length > 0) return merged;
+                        // 3) último recurso: embeds online de .am (página clásica)
+                        return amFindPage(titles, year, false, s, e)
+                            .then(function(page) {
+                                if (!page || !page.html) return [];
+                                return extractStreamsFromPage(page.html, page.referer, false);
+                            });
+                    });
+                // NOTA: .am online solo como último recurso; .org (slug exacto) manda.
+            }
 
-                            return extractStreamsFromPage(pageHtml, targetUrl, true);
-                        });
+            // ---------- SERIES ----------
+            // 1) .am: página de serie -> episodio -> embeds vimeos
+            return amFindPage(titles, year, true, s, e)
+                .then(function(page) {
+                    if (page && page.html) {
+                        return extractStreamsFromPage(page.html, page.referer, false)
+                            .then(function(amStreams) {
+                                if (amStreams.length > 0) return amStreams;
+                                return [];
+                            });
+                    }
+                    return [];
+                })
+                .then(function(amStreams) {
+                    if (amStreams.length > 0) return amStreams;
+                    // 2) .org episodios (hoy solo descargas; se filtran a embeds online)
+                    return orgEpisodeStreams(titles, year, s, e);
                 });
         })
         .catch(function(eStage) {
