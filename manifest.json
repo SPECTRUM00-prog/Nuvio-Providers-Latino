@@ -1,6 +1,6 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.16.0",
+  "version": "2.17.0",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -53,8 +53,8 @@
     {
       "id": "sololatino",
       "name": "SoloLatino",
-      "description": "Películas y Series en Español Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe). v2.1: health-check del m3u8 (nodos 502/muertos descartados — causa de los 'se queda cargando' de Coraline/Rio en TV), orden verificado-primero, resolver Voe con gate ALTCHA PBKDF2 en ES5 puro.",
-      "version": "2.1.0",
+      "description": "Peliculas y Series en Espanol Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe). v2.2: contra la loteria de idiomas del StreamWish - rescate voe POR IDIOMA (el que quede sin stream verificado-vivo se rescata, Latino primero; antes un Subtitulado vivo anulaba el respaldo Latino), tope de PoW adaptativo al presupuesto, cadena de espejos StreamWish ampliada (awish/flaswish/vibuxer/playerwish), master INCIERTO ya no corta la cadena de espejos y desempate final por idioma. Hereda v2.1: health-check de m3u8 y resolver Voe ALTCHA PBKDF2 en ES5 puro.",
+      "version": "2.2.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
