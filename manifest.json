@@ -1,6 +1,6 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.17.0",
+  "version": "2.17.1",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -53,8 +53,8 @@
     {
       "id": "sololatino",
       "name": "SoloLatino",
-      "description": "Peliculas y Series en Espanol Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe). v2.2: contra la loteria de idiomas del StreamWish - rescate voe POR IDIOMA (el que quede sin stream verificado-vivo se rescata, Latino primero; antes un Subtitulado vivo anulaba el respaldo Latino), tope de PoW adaptativo al presupuesto, cadena de espejos StreamWish ampliada (awish/flaswish/vibuxer/playerwish), master INCIERTO ya no corta la cadena de espejos y desempate final por idioma. Hereda v2.1: health-check de m3u8 y resolver Voe ALTCHA PBKDF2 en ES5 puro.",
-      "version": "2.2.0",
+      "description": "Peliculas y Series en Espanol Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe). v2.2.1 (hotfix TV cero streams: espejos recortados a los 3 canonicos y piso de presupuesto 15s por candidato para no morir a 30s por dominio colgado en QuickJS; hereda v2.2: rescate voe POR IDIOMA — Latino primero, PoW adaptativo, master INCIERTO no corta la cadena, orden final por idioma). Antes v2.2: contra la loteria de idiomas del StreamWish - rescate voe POR IDIOMA (el que quede sin stream verificado-vivo se rescata, Latino primero; antes un Subtitulado vivo anulaba el respaldo Latino), tope de PoW adaptativo al presupuesto, cadena de espejos StreamWish ampliada (awish/flaswish/vibuxer/playerwish), master INCIERTO ya no corta la cadena de espejos y desempate final por idioma. Hereda v2.1: health-check de m3u8 y resolver Voe ALTCHA PBKDF2 en ES5 puro.",
+      "version": "2.2.1",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
