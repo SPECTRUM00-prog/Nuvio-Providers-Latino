@@ -54,6 +54,19 @@
  *     calidad, Latino va antes que Castellano y Castellano antes que
  *     Subtitulado (es un plugin SoloLatino).
  *
+ * Hotfix v2.2.1 (2026-12) - TV en cero streams:
+ *  La ampliacion de espejos + continuar tras un master INCIERTO multiplicaba
+ *  la superficie de fetch en QuickJS, donde un dominio COLGADO se come 30s de
+ *  OkHttp sin posibilidad de aborto (no hay timers). Dos cuelgues mataban el
+ *  presupuesto de 45s y el runtime mataba el plugin a los 60s -> 0 streams.
+ *  - Cadena de espejos recortada a los 3 canonicos (strwish/streamwish.to/
+ *    hanerix): los 4 dominios extra solo daban basura (401/404/452b) y eran
+ *    superficie de cuelgue pura.
+ *  - La cadena ya no arranca candidatos con menos de SW_CHAIN_MIN_REMAINING_MS
+ *    (15s) de presupuesto: se reserva aire para el verify y el rescate voe.
+ *  - Se conserva el resto de v2.2 (rescate por idioma, PoW adaptativo, orden
+ *    por idioma, INCIERTO no corta la cadena).
+ *
  * Herencia v2.0 (se conserva):
  *  - CAPA RUNTIME ADAPTATIVA: QuickJS de NuvioTV no define setTimeout; HAS_TIMER
  *    decide entre fetch directo (OkHttp 30s/30s + presupuesto global 45s) o
@@ -63,7 +76,7 @@
  *  - Orden de rutas pelispedia.mov/vidurl primero, embed69 de respaldo.
  *  - Claves TV {imdb}-SxEE con episodio a 2 digitos.
  *  - Dedupe por URL + descarga-skip para mediafire/mega/1fichier/pixeldrain.
- *  - Diagnostico por console.error con tag [SoloLatino][v2.2].
+ *  - Diagnostico por console.error con tag [SoloLatino][v2.2.1].
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -72,7 +85,7 @@ var MIRROR_URL = "https://pelispedia.mov";
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 var NETWORK_TIMEOUT = 2800;
 
-var LOG_TAG = "[SoloLatino][v2.2]";
+var LOG_TAG = "[SoloLatino][v2.2.1]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -96,6 +109,10 @@ var VOE_POW_DEADLINE_MS = 14000;
 var VOE_POW_MAX_MS = 26000;
 var VOE_POW_RESERVE_MS = 7000;
 var VOE_MIN_REMAINING_MS = 12000;
+// Piso de presupuesto para que la cadena de espejos StreamWish arranque otro
+// candidato. Con menos aire se corta: en QuickJS un dominio colgado son 30s de
+// OkHttp sin aborto posible y hay que dejar verify + rescate voe vivos.
+var SW_CHAIN_MIN_REMAINING_MS = 15000;
 
 function tvNow() {
     try { return Date.now(); } catch (e2) { return 0; }
@@ -1032,16 +1049,12 @@ function resolveStreamWish(url) {
     var idMatch = targetUrl.match(/\/(?:e|f|v)\/([a-zA-Z0-9]+)/);
     var mirrors = [];
     if (idMatch && targetUrl.indexOf("strwish.com") === -1) {
-        // v2.2: cadena ampliada. Los dominios de la familia streamwish rotan
-        // independientemente (hglink/strwish suelen servir la pagina-trampa de
-        // 452b mientras otros dominios del mismo ID entregan el player real).
+        // v2.2.1: SOLO los 3 canonicos. Los dominios extra probados en v2.2
+        // (awish/flaswish/vibuxer/playerwish) devolvian basura (401/404/452b)
+        // y en QuickJS cada uno es 30s de riesgo de cuelgue sin aborto.
         mirrors.push("https://strwish.com/e/" + idMatch[1]);
         mirrors.push("https://streamwish.to/e/" + idMatch[1]);
-        mirrors.push("https://awish.pro/e/" + idMatch[1]);
-        mirrors.push("https://flaswish.com/e/" + idMatch[1]);
         mirrors.push("https://hanerix.com/e/" + idMatch[1]);
-        mirrors.push("https://vibuxer.com/e/" + idMatch[1]);
-        mirrors.push("https://playerwish.com/e/" + idMatch[1]);
     }
 
     // v2.2: un master INCIERTO (timeout x2) ya no corta la cadena. Se guarda
@@ -1051,7 +1064,10 @@ function resolveStreamWish(url) {
 
     function tryStreamWish(candidates, idx) {
         if (idx >= candidates.length) return Promise.resolve(fallbackResult);
-        if (tvRemaining() < 1500) return Promise.resolve(fallbackResult);
+        if (tvRemaining() < SW_CHAIN_MIN_REMAINING_MS) {
+            logDiag("streamwish: cadena cortada por presupuesto (quedan " + tvRemaining() + "ms)");
+            return Promise.resolve(fallbackResult);
+        }
         var curUrl = candidates[idx];
 
         return fetchWithTimeout(curUrl, {
