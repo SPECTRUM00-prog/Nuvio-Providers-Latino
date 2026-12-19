@@ -1,6 +1,6 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.18.0",
+  "version": "2.19.0",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -53,8 +53,8 @@
     {
       "id": "sololatino",
       "name": "SoloLatino",
-      "description": "Peliculas y Series en Espanol Latino desde SoloLatino / Embed69 (VidHide, StreamWish, Voe). v2.3 (forense HAR del usuario: el pipeline dataLink->AES->embeds esta sano; el fallo del TV es rechazo upstream a la huella de OkHttp — ahora stage-1 reintenta con UA Firefox real y referers del sitio, y hanerix va primero en StreamWish porque es el destino real de la pagina-trampa de hglink). Hereda v2.2.x: rescate voe POR IDIOMA (Latino primero), PoW adaptativo al presupuesto, master INCIERTO no corta la cadena de espejos, espejos canonicos 3, piso de presupuesto 15s por candidato, orden final por idioma y health-check de m3u8.",
-      "version": "2.3.0",
+      "description": "Peliculas y Series en Espanol Latino desde SoloLatino / Embed69 (VidHide, VidHigh, StreamWish, Voe). v2.4 (causa raiz de 'algunas peliculas no las agarra' confirmada con 13 HAR: vidhide esta migrando archivos a su plataforma nueva VidHigh vidhigh-embed.com, morencius responde 302 y la pagina es una shell sin m3u8 — se invirtio el algoritmo del player oficial: AES-128-CBC con clave/sal extraidas del bundle, verificado byte a byte contra el HAR; el resolver vidhigh pide el tracking cifrado y entrega el master.txt real con tokens frescos; verifyM3u8 ahora valida master.txt como HLS con RESOLUTION real). Hereda v2.3: reintento stage-1 con UA Firefox y referers reales, hanerix primero en StreamWish. Hereda v2.2.x: rescate voe POR IDIOMA, PoW adaptativo, INCIERTO no corta la cadena, orden final por idioma, health-check de m3u8.",
+      "version": "2.4.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
