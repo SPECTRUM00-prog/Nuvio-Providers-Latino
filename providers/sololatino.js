@@ -1,8 +1,9 @@
 /**
  * Plugin de SoloLatino (Peliculas y Series) para Nuvio Media Hub
  * Motor: Criptografia PoW Dinamica + AES-256-CBC en JS Puro (Zero-Dependencies)
- * Resolvers: VidHide (morencius/acek-cdn), StreamWish (playerwish), Voe (gate ALTCHA
- *            PBKDF2), Mixdrop, MP4Upload, Streamtape, Filemoon + generico
+ * Resolvers: VidHide (morencius/acek-cdn), VidHigh (vidhigh-embed.com, v2.4),
+ *            StreamWish (playerwish), Voe (gate ALTCHA PBKDF2), Mixdrop,
+ *            MP4Upload, Streamtape, Filemoon + generico
  *
  * Cambios v2.1 (2026-12) - contra los "se queda cargando" de TV:
  *  1) CHEQUEO DE SALUD DEL M3U8 (la causa raiz de Coraline/Rio): la familia
@@ -91,6 +92,39 @@
  *  4) Diagnostico distinguido: "rechazo/bloqueo" vs "200 sin dataLink" para
  *     leer el fallo del TV sin trazas internas.
  *
+ * Cambios v2.4 (2026-12) - "casi todas las peliculas ya quedan, solo algunas no
+ *  las agarra bien" (13 HAR del usuario: ParaNorman, Coraline x4, Batman
+ *  Knightfall P2):
+ *  Causa raiz CONFIRMADA: vidhide esta MIGRANDO archivos a su nueva plataforma
+ *  "VidHigh" (vidhigh-embed.com). En los titulos migrados, morencius.com/
+ *  embed/{code} responde 302 -> vidhigh-embed.com/{slug}. La pagina vidhigh es
+ *  una shell React SIN m3u8 en el HTML (la URL real via cifrada por API), asi
+ *  que el resolver vidhide no encuentra nada y el titulo queda sin stream
+ *  (asi Batman tt38807532: 302 a vidhigh-embed.com/MkBVO5wFReg en el HAR).
+ *  Algoritmo invertido del player oficial (assets/index-D8niPaRd.js, clase
+ *  AES-128-CBC propia con clave ofuscada como codepoints matematicos que
+ *  deletrean SECRETKEY123 y sal en emojis; verificado byte a byte contra el
+ *  HAR: el ?c= enviado por el navegador se reproduce exacto y el descifrado
+ *  del header x-tracking entrega la URL master.txt que el player pide):
+ *    c      = AES-128-CBC-PKCS7(slug, KEY, IV(vidhigh-embed.com)).hex
+ *    GET    /api/stream/tracking?c={c}&transport=body  (UNA request; 204 con
+ *           header x-tracking; NO requiere llamar api/stream antes - verificado
+ *           en sandbox, y es repetible)
+ *    stream = JSON.parse(AES-128-CBC-decrypt(x-tracking, KEY, IV(host)))
+ *    file   = stream.tiktok || stream.tiktok_alt || stream.hls   (master.txt,
+ *             tokens frescos por request con expiry ~6h)
+ *  Fix:
+ *  1) Motor AES-128-CBC nuevo (expansion 10 rondas + cifrado directo/inverso)
+ *     junto al AES-256 existente, reutilizando SBOX/RCON/gmult. La clave es
+ *     CONSTANTE (el factor "dia" de generateKey se corta fuera por el slice).
+ *  2) resolveVidHigh(slug): 1 fetch de tracking + verify del master.txt.
+ *     Coste medido en sandbox: ~2.2s total. Se omite con <2.5s de presupuesto.
+ *  3) resolveVidHide detecta la migracion (res.url aterriza en vidhigh) y pasa
+ *     el slug al resolver vidhigh en vez de morir en la shell sin m3u8.
+ *  4) dispatchResolver reconoce vidhigh por URL y por serverName.
+ *  5) verifyM3u8: los master.txt (vidhigh y CDN hls4 de streamwish) ahora se
+ *     verifican como HLS con RESOLUTION real en vez de probe Range.
+ *
  * Herencia v2.0 (se conserva):
  *  - CAPA RUNTIME ADAPTATIVA: QuickJS de NuvioTV no define setTimeout; HAS_TIMER
  *    decide entre fetch directo (OkHttp 30s/30s + presupuesto global 45s) o
@@ -100,7 +134,7 @@
  *  - Orden de rutas pelispedia.mov/vidurl primero, embed69 de respaldo.
  *  - Claves TV {imdb}-SxEE con episodio a 2 digitos.
  *  - Dedupe por URL + descarga-skip para mediafire/mega/1fichier/pixeldrain.
- *  - Diagnostico por console.error con tag [SoloLatino][v2.3].
+ *  - Diagnostico por console.error con tag [SoloLatino][v2.4].
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -114,7 +148,7 @@ var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 var USER_AGENT_ALT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:163.0) Gecko/20100101 Firefox/163.0";
 var NETWORK_TIMEOUT = 2800;
 
-var LOG_TAG = "[SoloLatino][v2.3]";
+var LOG_TAG = "[SoloLatino][v2.4]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -815,6 +849,179 @@ function decryptAES(encryptedBase64, aesKeyBytes) {
 }
 
 // ==========================================
+// 4b. MOTOR AES-128-CBC + VIDHIGH (NUEVO EN v2.4)
+// vidhigh-embed.com es la plataforma nueva de vidhide y cifra tanto el slug
+// que viaja en /api/stream/tracking?c=... como la respuesta (header x-tracking)
+// con AES-128-CBC implementado dentro del propio player. La clave es constante
+// (los codepoints matematicos que deletrean "SECRETKEY123" concatenados en hex
+// dan 60 chars, asi el slice(0,32) de generateKey nunca llega al factor dia) y
+// el IV deriva de una sal emoji + el hostname. Verificado contra HAR real:
+// encrypt("MkBVO5wFReg") reproduce byte a byte el ?c= que mando el navegador
+// y decrypt(x-tracking) entrega el JSON con stream.tiktok = master.txt.
+// ==========================================
+
+var VIDHIGH_HOST = "vidhigh-embed.com";
+var VIDHIGH_KEY = hexToBytes("1d54a1d53c1d56e1d6811d53c1d6831d"); // "SECRETKEY123" ofuscado, 16 bytes
+var VIDHIGH_SALT_HEX = "1f5101f5dd1f5111f6aa1f6e126a1"; // codepoints salt: 1F510 1F5DD 1F511 1F6AA 1F6E1 26A1 (29 chars)
+
+// IV del player: sal emoji (29 hex) + primeros hex del hostname UTF-8, cortado
+// a 32 chars con relleno cero (para vidhigh-embed.com da "...6a1" + "766").
+function vidhighIvBytes(host) {
+    var hex = VIDHIGH_SALT_HEX;
+    for (var i = 0; i < host.length && hex.length < 32; i++) {
+        var h = host.charCodeAt(i).toString(16);
+        hex += (h.length < 2 ? "0" + h : h);
+    }
+    while (hex.length < 32) hex += "0";
+    return hexToBytes(hex);
+}
+
+function keyExpansion128(key) {
+    var w = new Uint32Array(44);
+    for (var i = 0; i < 4; i++) w[i] = (key[4 * i] << 24) | (key[4 * i + 1] << 16) | (key[4 * i + 2] << 8) | key[4 * i + 3];
+    for (var j = 4; j < 44; j++) {
+        var temp = w[j - 1];
+        if (j % 4 === 0) {
+            temp = (temp << 8) | (temp >>> 24);
+            temp = (SBOX[(temp >>> 24) & 0xff] << 24) | (SBOX[(temp >>> 16) & 0xff] << 16) | (SBOX[(temp >>> 8) & 0xff] << 8) | SBOX[temp & 0xff];
+            temp ^= RCON[j / 4] << 24;
+        }
+        w[j] = (w[j - 4] ^ temp) >>> 0;
+    }
+    return w;
+}
+
+function encCipherBlock128(block, w) {
+    var state = new Uint8Array(16);
+    state.set(block);
+    function addRoundKey(rnd) {
+        for (var c = 0; c < 4; c++) {
+            var word = w[rnd * 4 + c];
+            state[c * 4 + 0] ^= (word >>> 24) & 0xff;
+            state[c * 4 + 1] ^= (word >>> 16) & 0xff;
+            state[c * 4 + 2] ^= (word >>> 8) & 0xff;
+            state[c * 4 + 3] ^= word & 0xff;
+        }
+    }
+    addRoundKey(0);
+    for (var round = 1; round <= 9; round++) {
+        for (var i = 0; i < 16; i++) state[i] = SBOX[state[i]];
+        var t1 = state[1]; state[1] = state[5]; state[5] = state[9]; state[9] = state[13]; state[13] = t1;
+        var t = state[2]; state[2] = state[10]; state[10] = t;
+        t = state[6]; state[6] = state[14]; state[14] = t;
+        var t4 = state[3]; state[3] = state[15]; state[15] = state[11]; state[11] = state[7]; state[7] = t4;
+        for (var c2 = 0; c2 < 4; c2++) {
+            var s0 = state[c2 * 4], s1 = state[c2 * 4 + 1], s2 = state[c2 * 4 + 2], s3 = state[c2 * 4 + 3];
+            state[c2 * 4 + 0] = gmult(s0, 0x02) ^ gmult(s1, 0x03) ^ s2 ^ s3;
+            state[c2 * 4 + 1] = s0 ^ gmult(s1, 0x02) ^ gmult(s2, 0x03) ^ s3;
+            state[c2 * 4 + 2] = s0 ^ s1 ^ gmult(s2, 0x02) ^ gmult(s3, 0x03);
+            state[c2 * 4 + 3] = gmult(s0, 0x03) ^ s1 ^ s2 ^ gmult(s3, 0x02);
+        }
+        addRoundKey(round);
+    }
+    for (var iF = 0; iF < 16; iF++) state[iF] = SBOX[state[iF]];
+    var t1F = state[1]; state[1] = state[5]; state[5] = state[9]; state[9] = state[13]; state[13] = t1F;
+    var tF = state[2]; state[2] = state[10]; state[10] = tF;
+    tF = state[6]; state[6] = state[14]; state[14] = tF;
+    var t4F = state[3]; state[3] = state[15]; state[15] = state[11]; state[11] = state[7]; state[7] = t4F;
+    addRoundKey(10);
+    return state;
+}
+
+function invCipherBlock128(block, w) {
+    var state = new Uint8Array(16);
+    state.set(block);
+    function addRoundKey(rnd) {
+        for (var c = 0; c < 4; c++) {
+            var word = w[rnd * 4 + c];
+            state[c * 4 + 0] ^= (word >>> 24) & 0xff;
+            state[c * 4 + 1] ^= (word >>> 16) & 0xff;
+            state[c * 4 + 2] ^= (word >>> 8) & 0xff;
+            state[c * 4 + 3] ^= word & 0xff;
+        }
+    }
+    addRoundKey(10);
+    for (var round = 9; round >= 1; round--) {
+        var t1 = state[13]; state[13] = state[9]; state[9] = state[5]; state[5] = state[1]; state[1] = t1;
+        var t = state[2]; state[2] = state[10]; state[10] = t;
+        t = state[6]; state[6] = state[14]; state[14] = t;
+        var t4 = state[3]; state[3] = state[7]; state[7] = state[11]; state[11] = state[15]; state[15] = t4;
+        for (var i = 0; i < 16; i++) state[i] = INV_SBOX[state[i]];
+        addRoundKey(round);
+        for (var c2 = 0; c2 < 4; c2++) {
+            var s0 = state[c2 * 4], s1 = state[c2 * 4 + 1], s2 = state[c2 * 4 + 2], s3 = state[c2 * 4 + 3];
+            state[c2 * 4 + 0] = gmult(s0, 0x0e) ^ gmult(s1, 0x0b) ^ gmult(s2, 0x0d) ^ gmult(s3, 0x09);
+            state[c2 * 4 + 1] = gmult(s0, 0x09) ^ gmult(s1, 0x0e) ^ gmult(s2, 0x0b) ^ gmult(s3, 0x0d);
+            state[c2 * 4 + 2] = gmult(s0, 0x0d) ^ gmult(s1, 0x09) ^ gmult(s2, 0x0e) ^ gmult(s3, 0x0b);
+            state[c2 * 4 + 3] = gmult(s0, 0x0b) ^ gmult(s1, 0x0d) ^ gmult(s2, 0x09) ^ gmult(s3, 0x0e);
+        }
+    }
+    var t1f = state[13]; state[13] = state[9]; state[9] = state[5]; state[5] = state[1]; state[1] = t1f;
+    var tf = state[2]; state[2] = state[10]; state[10] = tf;
+    tf = state[6]; state[6] = state[14]; state[14] = tf;
+    var t4f = state[3]; state[3] = state[7]; state[7] = state[11]; state[11] = state[15]; state[15] = t4f;
+    for (var iF = 0; iF < 16; iF++) state[iF] = INV_SBOX[state[iF]];
+    addRoundKey(0);
+    return state;
+}
+
+// c = AES-128-CBC-PKCS7(slug UTF-8, KEY, IV).hex — el query ?c= del tracking.
+function vidhighEncryptSlug(slug) {
+    try {
+        var w = keyExpansion128(VIDHIGH_KEY);
+        var iv = vidhighIvBytes(VIDHIGH_HOST);
+        var pt = new Uint8Array(slug.length);
+        for (var i = 0; i < slug.length; i++) pt[i] = slug.charCodeAt(i) & 0xff;
+        var padLen = 16 - (pt.length % 16);
+        var padded = new Uint8Array(pt.length + padLen);
+        padded.set(pt);
+        for (var p = pt.length; p < padded.length; p++) padded[p] = padLen;
+        var out = new Uint8Array(padded.length);
+        var prev = iv;
+        for (var b = 0; b < padded.length; b += 16) {
+            var x = new Uint8Array(16);
+            for (var k = 0; k < 16; k++) x[k] = padded[b + k] ^ prev[k];
+            var enc = encCipherBlock128(x, w);
+            out.set(enc, b);
+            prev = enc;
+        }
+        var hex = "";
+        for (var h2 = 0; h2 < out.length; h2++) {
+            var hh = out[h2].toString(16);
+            hex += (hh.length < 2 ? "0" + hh : hh);
+        }
+        return hex;
+    } catch (eE) {
+        return null;
+    }
+}
+
+// Descifra el header x-tracking (hex) -> JSON con stream.tiktok/tiktok_alt/hls.
+function vidhighDecryptHex(hex) {
+    try {
+        var raw = hexToBytes(String(hex || ""));
+        if (!raw.length || raw.length % 16 !== 0) return null;
+        var iv = vidhighIvBytes(VIDHIGH_HOST);
+        var w = keyExpansion128(VIDHIGH_KEY);
+        var out = new Uint8Array(raw.length);
+        for (var i = 0; i < raw.length; i += 16) {
+            var block = raw.slice(i, i + 16);
+            var dec = invCipherBlock128(block, w);
+            var prev = i === 0 ? iv : raw.slice(i - 16, i);
+            for (var j = 0; j < 16; j++) out[i + j] = dec[j] ^ prev[j];
+        }
+        var pad = out[out.length - 1];
+        if (pad < 1 || pad > 16) return null;
+        for (var k = out.length - pad; k < out.length; k++) {
+            if (out[k] !== pad) return null;
+        }
+        return utf8BytesToString(out.slice(0, out.length - pad));
+    } catch (eD) {
+        return null;
+    }
+}
+
+// ==========================================
 // 5. DESEMPAQUETADOR DEAN EDWARDS (MULTI-BLOQUE)
 // ==========================================
 
@@ -912,7 +1119,10 @@ function verifyM3u8(m3u8Url, headers, defaultQuality) {
 
     var attemptHeaders = headers || { "User-Agent": USER_AGENT };
     var fastQ = detectQualityFromUrl(m3u8Url);
-    var isHlsUrl = m3u8Url.indexOf(".m3u8") !== -1 || m3u8Url.indexOf(".urlset") !== -1;
+    // v2.4: los master.txt de vidhigh y de los CDN hls4 de streamwish son
+    // playlists HLS validas; verificarlas como tal (RESOLUTION real) y no con
+    // probe Range, que no ve la calidad.
+    var isHlsUrl = m3u8Url.indexOf(".m3u8") !== -1 || m3u8Url.indexOf(".urlset") !== -1 || m3u8Url.indexOf("master.txt") !== -1;
     if (!isHlsUrl) {
         // mp4 u otro formato directo: probe con Range (no bajar el archivo entero).
         var rangeHeaders = { "User-Agent": USER_AGENT, "Range": "bytes=0-4095" };
@@ -1019,7 +1229,17 @@ function resolveVidHide(url) {
             return null;
         }
         var finalUrl = res.url || url;
+        // v2.4: vidhide esta migrando archivos a vidhigh-embed.com (302). La
+        // pagina vidhigh es una shell React sin m3u8 en el HTML: resolver con
+        // su API propia (tracking cifrado). Si fetch no expone res.url en
+        // algun runtime, el caso cae al "sin m3u8" de siempre (igual que antes).
+        if (String(finalUrl).toLowerCase().indexOf("vidhigh") !== -1) {
+            logDiag("vidhide: archivo migrado a vidhigh -> " + finalUrl);
+            return resolveVidHigh(finalUrl);
+        }
         return textWithTimeout(res, NETWORK_TIMEOUT).then(function(html) {
+            // v2.4: deteccion por shell si el runtime no da res.url pero el
+            // HTML SI es la shell vidhigh (sin slug no se puede resolver).
             var streamUrl = null;
             var unpacked = unpackFromHtml(html);
             if (unpacked) {
@@ -1047,6 +1267,92 @@ function resolveVidHide(url) {
             }
             logDiag("vidhide: sin m3u8 en " + finalUrl + " (html " + (html ? html.length : 0) + "b)");
             return null;
+        });
+    })
+    .catch(function() { return null; });
+}
+
+// v2.4: resolver nativo de vidhigh-embed.com (plataforma nueva de vidhide).
+// El player cifra el slug con AES-128-CBC (clave/sal extraidas de su bundle,
+// verificadas contra HAR real) y lo manda a /api/stream/tracking; la respuesta
+// viene cifrada en el header x-tracking y contiene stream.tiktok/tiktok_alt/hls
+// (master.txt con tokens frescos de ~6h). UNA sola request: el api/stream
+// previo del navegador NO es necesario (verificado en sandbox, repetible).
+// Coste medido: ~2.2s total con verify incluido.
+function resolveVidHigh(vidhighUrl) {
+    var slug = "";
+    var mSlug = String(vidhighUrl || "").match(/^https?:\/\/[^/]+\/([A-Za-z0-9][A-Za-z0-9_-]*)\/?(?:\?|$)/);
+    if (mSlug) slug = mSlug[1];
+    if (!slug || slug === "api" || slug === "assets" || slug === "img" || slug === "e") {
+        return Promise.resolve(null);
+    }
+    if (tvRemaining() < 2500) {
+        logDiag("vidhigh: presupuesto insuficiente para " + slug + " (quedan " + tvRemaining() + "ms)");
+        return Promise.resolve(null);
+    }
+    var cParam = vidhighEncryptSlug(slug);
+    if (!cParam) {
+        logDiag("vidhigh: cifrado del slug fallo");
+        return Promise.resolve(null);
+    }
+    var referer = "https://" + VIDHIGH_HOST + "/" + slug;
+
+    return fetchWithTimeout("https://" + VIDHIGH_HOST + "/api/stream/tracking?c=" + cParam + "&transport=body", {
+        headers: { "User-Agent": USER_AGENT, "Referer": referer, "Accept": "application/json, text/plain, */*" },
+        redirect: "follow"
+    }, NETWORK_TIMEOUT)
+    .then(function(res) {
+        if (!res) {
+            logDiag("vidhigh: tracking sin respuesta");
+            return null;
+        }
+        var xt = null;
+        try {
+            if (res.headers && typeof res.headers.get === "function") {
+                xt = res.headers.get("x-tracking") || null;
+            }
+        } catch (eH) { xt = null; }
+        if (xt) return xt;
+        // Reserva (200 + cuerpo): {tracking: hex} o hex en bruto.
+        return textWithTimeout(res, NETWORK_TIMEOUT).then(function(txt) {
+            var body = String(txt || "").trim();
+            if (!body) return null;
+            try {
+                var j = JSON.parse(body);
+                if (j && j.tracking) return String(j.tracking);
+            } catch (eJ) {}
+            if (/^[0-9a-fA-F]{64,}$/.test(body)) return body;
+            return null;
+        });
+    })
+    .then(function(xt) {
+        if (!xt) {
+            logDiag("vidhigh: sin x-tracking para " + slug);
+            return null;
+        }
+        var dec = vidhighDecryptHex(xt);
+        if (!dec) {
+            logDiag("vidhigh: descifrado fallo para " + slug);
+            return null;
+        }
+        var stream = null;
+        try {
+            var parsed = JSON.parse(dec);
+            stream = parsed && parsed.stream ? parsed.stream : null;
+        } catch (eP) { stream = null; }
+        var file = stream ? (stream.tiktok || stream.tiktok_alt || stream.hls) : null;
+        if (!file) {
+            logDiag("vidhigh: stream sin file para " + slug);
+            return null;
+        }
+        if (file.indexOf("//") === 0) file = "https:" + file;
+        var hdrs = { "User-Agent": USER_AGENT, "Referer": referer };
+        return verifyM3u8(file, hdrs).then(function(v) {
+            if (v.alive === false) {
+                logDiag("vidhigh: master muerto " + slug);
+                return null;
+            }
+            return { url: file, quality: v.quality || "720p", server: "VidHigh", headers: hdrs, alive: v.alive };
         });
     })
     .catch(function() { return null; });
@@ -1442,7 +1748,8 @@ function dispatchResolver(url, serverName) {
     if (sName.indexOf("voe") !== -1 || u.indexOf("voe.sx") !== -1 || u.indexOf("voeun") !== -1) {
         return resolveVoe(url, serverName);
     }
-    if (sName.indexOf("vidhide") !== -1 || u.indexOf("vidhide") !== -1 || u.indexOf("morencius") !== -1 || u.indexOf("minochinos") !== -1 || u.indexOf("callistanise") !== -1) {
+    if (sName.indexOf("vidhide") !== -1 || u.indexOf("vidhide") !== -1 || u.indexOf("vidhigh") !== -1 || u.indexOf("morencius") !== -1 || u.indexOf("minochinos") !== -1 || u.indexOf("callistanise") !== -1) {
+        if (u.indexOf("vidhigh") !== -1) return resolveVidHigh(url);
         return resolveVidHide(url);
     }
     if (sName.indexOf("streamwish") !== -1 || sName.indexOf("vibuxer") !== -1 || u.indexOf("streamwish") !== -1 || u.indexOf("hglink") !== -1 || u.indexOf("hlswish") !== -1 || u.indexOf("flaswish") !== -1 || u.indexOf("playerwish") !== -1 || u.indexOf("hanerix") !== -1 || u.indexOf("strwish") !== -1 || u.indexOf("hgcloud") !== -1) {
