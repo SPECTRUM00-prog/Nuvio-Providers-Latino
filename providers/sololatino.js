@@ -67,6 +67,30 @@
  *  - Se conserva el resto de v2.2 (rescate por idioma, PoW adaptativo, orden
  *    por idioma, INCIERTO no corta la cadena).
  *
+ * Cambios v2.3 (2026-12) - contra "TV cero streams" con codigo sano (forense HAR):
+ *  Analisis de 5 archivos HAR reales del navegador del usuario (sololatino.net,
+ *  embed69 /f/, morencius, hanerix, CDN streamwish) + parseo offline del codigo
+ *  v2.2.1 contra esas paginas reales: el pipeline (dataLink -> AES -> embeds ->
+ *  resolvers) es 100% sano y reproduce desde Node y TV-sim. El fallo del TV es
+ *  PREVIO al parsing: pelispedia/embed69 rechazan a OkHttp del TV (challenge/
+ *  huella) mientras el navegador pasa (el HAR muestra cf_clearance obligatoria
+ *  en embed69.org incluso para IP residencial). Fix:
+ *  1) REINTENTO CON UA ALTERNATIVO en stage-1: si la ruta responde HTTP>=400,
+ *     pagina de challenge ("Just a moment", challenge-platform...) o 200 sin
+ *     rastro de dataLink/LINK_CHALLENGE/POW_CHALLENGE, se reintenta UNA vez con
+ *     USER_AGENT_ALT (Firefox 163, el UA real con el que el navegador del
+ *     usuario pasa siempre). Cada intento conserva el presupuesto de red.
+ *  2) REFERERS REALES: embed69 /f/ se pide con Referer https://sololatino.net/
+ *     (asi lo hace el navegador segun el HAR) y pelispedia con su propio origen.
+ *  3) ESPEJO STREAMWISH REORDENADO: hanerix.com PRIMERO. El HAR del usuario y
+ *     las pruebas de sandbox coinciden: la pagina-trampa de hglink.to ("Page is
+ *     loading", 452b) redirige por JS a hanerix.com/e/{id}, y hanerix es el
+ *     unico espejo que sirve pagina con m3u8. Probar strwish/streamwish.to
+ *     primero eran 2-3 fetches de trampa antes del util (~3-9s perdidos por
+ *     embed en QuickJS). Orden nuevo: hanerix -> strwish -> streamwish.to.
+ *  4) Diagnostico distinguido: "rechazo/bloqueo" vs "200 sin dataLink" para
+ *     leer el fallo del TV sin trazas internas.
+ *
  * Herencia v2.0 (se conserva):
  *  - CAPA RUNTIME ADAPTATIVA: QuickJS de NuvioTV no define setTimeout; HAS_TIMER
  *    decide entre fetch directo (OkHttp 30s/30s + presupuesto global 45s) o
@@ -76,16 +100,21 @@
  *  - Orden de rutas pelispedia.mov/vidurl primero, embed69 de respaldo.
  *  - Claves TV {imdb}-SxEE con episodio a 2 digitos.
  *  - Dedupe por URL + descarga-skip para mediafire/mega/1fichier/pixeldrain.
- *  - Diagnostico por console.error con tag [SoloLatino][v2.2.1].
+ *  - Diagnostico por console.error con tag [SoloLatino][v2.3].
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
 var BASE_URL = "https://embed69.org";
 var MIRROR_URL = "https://pelispedia.mov";
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+// v2.3: UA de reserva para el reintento de stage-1. Es el UA real del navegador
+// Firefox con el que el usuario accede sin problemas a sololatino/embed69
+// (confirmado en su HAR): si Cloudflare rechaza la huella Chrome de OkHttp,
+// el reintento con este UA es la segunda y ultima bala.
+var USER_AGENT_ALT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:163.0) Gecko/20100101 Firefox/163.0";
 var NETWORK_TIMEOUT = 2800;
 
-var LOG_TAG = "[SoloLatino][v2.2.1]";
+var LOG_TAG = "[SoloLatino][v2.3]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -1052,9 +1081,14 @@ function resolveStreamWish(url) {
         // v2.2.1: SOLO los 3 canonicos. Los dominios extra probados en v2.2
         // (awish/flaswish/vibuxer/playerwish) devolvian basura (401/404/452b)
         // y en QuickJS cada uno es 30s de riesgo de cuelgue sin aborto.
+        // v2.3: hanerix PRIMERO. Forense HAR del usuario + sandbox: la pagina
+        // trampa de hglink.to ("Page is loading", 452b) redirige por JS a
+        // hanerix.com/e/{id} y hanerix es el unico espejo que sirvio pagina
+        // con m3u8 (strwish/streamwish.to son trampa casi siempre). Con
+        // hanerix primero se ahorran 2 fetches de trampa por embed.
+        mirrors.push("https://hanerix.com/e/" + idMatch[1]);
         mirrors.push("https://strwish.com/e/" + idMatch[1]);
         mirrors.push("https://streamwish.to/e/" + idMatch[1]);
-        mirrors.push("https://hanerix.com/e/" + idMatch[1]);
     }
 
     // v2.2: un master INCIERTO (timeout x2) ya no corta la cadena. Se guarda
@@ -1470,86 +1504,143 @@ function parseDataLinkTolerant(html) {
     return files;
 }
 
-function fetchAndDecryptUrl(targetUrl) {
+// v2.3: firmas de pagina de bloqueo/challenge (Cloudflare y similares).
+function looksLikeBlockHtml(html) {
+    if (!html) return true;
+    var low = String(html).toLowerCase();
+    var markers = ["just a moment", "challenge-platform", "cf_chl_", "cf-browser-verification", "attention required"];
+    for (var i = 0; i < markers.length; i++) {
+        if (low.indexOf(markers[i]) !== -1) return true;
+    }
+    return false;
+}
+
+// v2.3: descarga una pagina de ruta upstream con el UA dado y devuelve
+// {status, html} sin lanzar nunca (para poder decidir el reintento).
+function fetchStage1Page(targetUrl, ua, referer) {
     return fetchWithTimeout(targetUrl, {
-        headers: { "User-Agent": USER_AGENT, "Referer": targetUrl }
+        headers: { "User-Agent": ua, "Referer": referer }
     }, NETWORK_TIMEOUT)
     .then(function(res) {
         if (!res || !res.ok) {
-            logDiag("ruta " + targetUrl + " -> HTTP " + (res ? res.status : "null"));
-            return "";
+            return { status: res ? res.status : 0, html: "" };
         }
-        return textWithTimeout(res, NETWORK_TIMEOUT);
+        return textWithTimeout(res, NETWORK_TIMEOUT).then(function(html) {
+            return { status: res.status, html: html || "" };
+        });
     })
-    .then(function(html) {
-        if (!html) return [];
+    .catch(function() { return { status: 0, html: "" }; });
+}
 
-        var dataLinkMatch = html.match(/(?:let|var|const)\s+dataLink\s*=\s*(\[[\s\S]*?\])\s*;/i);
-        var files = null;
+// v2.3: parseo puro de una pagina stage-1 ya descargada. Es la mitad del
+// antiguo fetchAndDecryptUrl (dataLink -> clave -> embeds), ahora separado
+// para poder alimentarlo con el intento original o con el reintento ALT.
+function parseStage1Page(targetUrl, attempt) {
+    var html = attempt.html;
+    if (!html) {
+        logDiag("ruta " + targetUrl + " -> HTTP " + attempt.status + " sin cuerpo");
+        return [];
+    }
 
-        if (dataLinkMatch) {
-            try {
-                files = JSON.parse(dataLinkMatch[1]);
-            } catch (eParse) {
-                files = null;
-            }
+    var dataLinkMatch = html.match(/(?:let|var|const)\s+dataLink\s*=\s*(\[[\s\S]*?\])\s*;/i);
+    var files = null;
+
+    if (dataLinkMatch) {
+        try {
+            files = JSON.parse(dataLinkMatch[1]);
+        } catch (eParse) {
+            files = null;
         }
-        if (!files || !files.length) {
-            files = parseDataLinkTolerant(html);
-        }
-        if (!files || !files.length) {
+    }
+    if (!files || !files.length) {
+        files = parseDataLinkTolerant(html);
+    }
+    if (!files || !files.length) {
+        if (looksLikeBlockHtml(html)) {
+            logDiag("ruta " + targetUrl + " -> pagina de challenge/bloqueo (HTTP " + attempt.status + ", html " + html.length + "b)");
+        } else {
             logDiag("ruta " + targetUrl + " -> 200 sin dataLink util (html " + html.length + "b)");
+        }
+        return [];
+    }
+
+    var aesKey = null;
+    var mode = "LINK";
+
+    var linkC = html.match(/(?:const|let|var)\s+LINK_CHALLENGE\s*=\s*['"]([^'"]+)['"]/i);
+    var linkS = html.match(/(?:const|let|var)\s+LINK_SALT\s*=\s*['"]([^'"]+)['"]/i);
+
+    if (linkC) {
+        aesKey = sha256(linkC[1] + (linkS ? linkS[1] : ""));
+    } else {
+        var cMatch = html.match(/(?:const|let|var)\s+POW_CHALLENGE\s*=\s*['"]([^'"]+)['"]/i);
+        var dMatch = html.match(/(?:const|let|var)\s+POW_DIFFICULTY\s*=\s*(\d+)/i);
+        var sMatch = html.match(/(?:const|let|var)\s+POW_SALT\s*=\s*['"]([^'"]+)['"]/i);
+        if (!cMatch) {
+            logDiag("ruta " + targetUrl + " -> sin LINK_CHALLENGE ni POW_CHALLENGE");
             return [];
         }
-
-        var aesKey = null;
-        var mode = "LINK";
-
-        var linkC = html.match(/(?:const|let|var)\s+LINK_CHALLENGE\s*=\s*['"]([^'"]+)['"]/i);
-        var linkS = html.match(/(?:const|let|var)\s+LINK_SALT\s*=\s*['"]([^'"]+)['"]/i);
-
-        if (linkC) {
-            aesKey = sha256(linkC[1] + (linkS ? linkS[1] : ""));
-        } else {
-            var cMatch = html.match(/(?:const|let|var)\s+POW_CHALLENGE\s*=\s*['"]([^'"]+)['"]/i);
-            var dMatch = html.match(/(?:const|let|var)\s+POW_DIFFICULTY\s*=\s*(\d+)/i);
-            var sMatch = html.match(/(?:const|let|var)\s+POW_SALT\s*=\s*['"]([^'"]+)['"]/i);
-            if (!cMatch) {
-                logDiag("ruta " + targetUrl + " -> sin LINK_CHALLENGE ni POW_CHALLENGE");
-                return [];
-            }
-            mode = "POW";
-            var nonce = solvePoW(cMatch[1], parseInt(dMatch ? dMatch[1] : "3", 10));
-            if (nonce === -1) {
-                logDiag("ruta " + targetUrl + " -> PoW sin solucion (tope de tiempo)");
-                return [];
-            }
-            aesKey = sha256(cMatch[1] + nonce + (sMatch ? sMatch[1] : ""));
+        mode = "POW";
+        var nonce = solvePoW(cMatch[1], parseInt(dMatch ? dMatch[1] : "3", 10));
+        if (nonce === -1) {
+            logDiag("ruta " + targetUrl + " -> PoW sin solucion (tope de tiempo)");
+            return [];
         }
+        aesKey = sha256(cMatch[1] + nonce + (sMatch ? sMatch[1] : ""));
+    }
 
-        var embeds = [];
-        var failCount = 0;
-        for (var i = 0; i < files.length; i++) {
-            var file = files[i];
-            var lang = file.video_language === "LAT" ? "Latino" :
-                       file.video_language === "ESP" ? "Castellano" :
-                       file.video_language === "SUB" ? "Subtitulado" :
-                       (file.video_language || "VO");
-            if (file.sortedEmbeds) {
-                for (var j = 0; j < file.sortedEmbeds.length; j++) {
-                    var embed = file.sortedEmbeds[j];
-                    var decryptedUrl = decryptAES(embed.link, aesKey);
-                    if (decryptedUrl) {
-                        embeds.push({ url: decryptedUrl.replace(/`/g, "").trim(), server: embed.servername, lang: lang });
-                    } else {
-                        failCount++;
-                    }
+    var embeds = [];
+    var failCount = 0;
+    for (var i = 0; i < files.length; i++) {
+        var file = files[i];
+        var lang = file.video_language === "LAT" ? "Latino" :
+                   file.video_language === "ESP" ? "Castellano" :
+                   file.video_language === "SUB" ? "Subtitulado" :
+                   (file.video_language || "VO");
+        if (file.sortedEmbeds) {
+            for (var j = 0; j < file.sortedEmbeds.length; j++) {
+                var embed = file.sortedEmbeds[j];
+                var decryptedUrl = decryptAES(embed.link, aesKey);
+                if (decryptedUrl) {
+                    embeds.push({ url: decryptedUrl.replace(/`/g, "").trim(), server: embed.servername, lang: lang });
+                } else {
+                    failCount++;
                 }
             }
         }
+    }
 
-        logDiag("ruta " + targetUrl.replace(/^https?:\/\//i, "") + " -> OK modo " + mode + ": " + embeds.length + " embeds (" + failCount + " sin descifrar)");
-        return embeds;
+    logDiag("ruta " + targetUrl.replace(/^https?:\/\//i, "") + " -> OK modo " + mode + ": " + embeds.length + " embeds (" + failCount + " sin descifrar)");
+    return embeds;
+}
+
+function fetchAndDecryptUrl(targetUrl) {
+    // v2.3: el referer imita el flujo real (HAR del usuario: embed69 /f/ llega
+    // referido desde sololatino.net). Si la ruta responde rechazo (HTTP>=400),
+    // pagina de challenge, o 200 sin rastro de dataLink/challenge, se reintenta
+    // UNA vez con USER_AGENT_ALT antes de pasar a la siguiente ruta: el
+    // UA Chrome/124 de OkHttp puede ser exactamente lo que Cloudflare filtra
+    // en el TV, y el Firefox/163 es el UA con el que el navegador del usuario
+    // entra siempre.
+    var referer = targetUrl.indexOf("embed69.org") !== -1 ? "https://sololatino.net/" : MIRROR_URL + "/";
+    var hostTag = targetUrl.replace(/^https?:\/\//i, "").split("/")[0];
+
+    return fetchStage1Page(targetUrl, USER_AGENT, referer)
+    .then(function(attempt) {
+        var hasData = attempt.html.indexOf("dataLink") !== -1 ||
+                      attempt.html.indexOf("LINK_CHALLENGE") !== -1 ||
+                      attempt.html.indexOf("POW_CHALLENGE") !== -1;
+        var needsAlt = attempt.status >= 400 || !hasData || looksLikeBlockHtml(attempt.html);
+        if (!needsAlt) return attempt;
+        if (attempt.status >= 400 || looksLikeBlockHtml(attempt.html)) {
+            logDiag("ruta " + hostTag + " -> rechazo/bloqueo (HTTP " + attempt.status + "); reintento con UA alternativo");
+        } else {
+            logDiag("ruta " + hostTag + " -> 200 sin datos (" + attempt.html.length + "b); reintento con UA alternativo");
+        }
+        return fetchStage1Page(targetUrl, USER_AGENT_ALT, referer);
+    })
+    .then(function(attempt) {
+        return parseStage1Page(targetUrl, attempt);
     })
     .catch(function() { return []; });
 }
