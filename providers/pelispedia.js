@@ -4,6 +4,18 @@
  * Motor: 100% Cadenas de Promesas (Hermes / FireTV / Android TV / Desktop Safe)
  * Criptografía: SHA-256 + AES-256-CBC nativo sobre TypedArrays (LINK_CHALLENGE / PoW Fallback)
  *
+ * Cambios v1.3 (2026-12) - Mejora StreamWish del HAR del usuario del
+ * 26-12-19 (repo Testing-HAR-files, captura de jkanime):
+ *  - audinifer.com es el front vivo actual de StreamWish (el navegador
+ *    real reproduce audinifer.com/stream/... tras el shell trampa
+ *    "Loading" de hgcloud.to). Va PRIMERO en la cadena de espejos,
+ *    delante de hanerix.
+ *  - extractStreamWishM3u8(html, originUrl): en la pagina del espejo se
+ *    prefiere el link RELATIVO hls4 "/stream/..." (el que reproduce el
+ *    navegador) sobre el absoluto hls2 (premilkyway), con fallback al
+ *    comportamiento anterior. Aditivo, sin tocar el resto del motor.
+ *    Marcador logcat: [PelisPedia][v1.3].
+ *
  * Cambios v1.2-VIDHIGH (2026-12) - FIX de "algunas peliculas no agarran",
  * diagnosticado con los HARs reales del usuario (repo Testing-HAR-files).
  * Fallo reproducido: ParaNorman tt1623288 en pelispedia.js v1.1 devolvia
@@ -110,7 +122,7 @@ var HAS_TIMER = (typeof setTimeout === "function");
 var GLOBAL_BUDGET_MS = 45000;
 var START_TS = 0;
 
-var LOG_TAG = "[PelisPedia][v1.2]";
+var LOG_TAG = "[PelisPedia][v1.3]";
 
 function tvNow() {
     try { return Date.now(); } catch (e2) { return 0; }
@@ -1466,7 +1478,7 @@ function resolveVidHigh(vidhighUrl) {
     .catch(function() { return null; });
 }
 
-function extractStreamWishM3u8(html) {
+function extractStreamWishM3u8(html, originUrl) {
     if (!html) return null;
     var cleanHtml = html.replace(/\\\//g, "/");
     var directMatch = cleanHtml.match(/(?:file|sources|src)\s*:\s*["'](https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)["']/i) ||
@@ -1475,6 +1487,18 @@ function extractStreamWishM3u8(html) {
 
     var unpacked = unpackFromHtml(html);
     if (unpacked) {
+        // v1.3 (HAR 26-12-19): en la pagina del espejo el unpack revela
+        // links={"hls4":"/stream/..." RELATIVA (la que reproduce el navegador
+        // real), "hls2":"https://premilkyway..."}. La relativa resuelta contra
+        // el origin tiene prioridad; si no hay origin o no existe hls4 se
+        // conserva el comportamiento anterior (primera m3u8 absoluta).
+        var origin = "";
+        var om = String(originUrl || "").match(/^(https?:\/\/[^\/]+)/i);
+        if (om) origin = om[1];
+        if (origin) {
+            var rel = unpacked.match(/["']hls4["']\s*:\s*["'](\/[^"']+\.m3u8[^"']*)["']/i);
+            if (rel) return origin + rel[1];
+        }
         var m3u8 = unpacked.match(/["'](https?:\/\/[^"'\s<>]+\.m3u8[^"'\s<>]*)["']/i) ||
                    unpacked.match(/https?:\/\/[^"'\s<>\\]+\.m3u8[^"'\s<>]*/i);
         if (m3u8) return m3u8[1] || m3u8[0];
@@ -1491,14 +1515,16 @@ function resolveStreamWish(url, refererUrl) {
     var idMatch = targetUrl.match(/\/(?:e|f|v)\/([a-zA-Z0-9]+)/);
     var mirrors = [];
     if (idMatch && targetUrl.indexOf("strwish.com") === -1) {
-        // v2.2.1: SOLO los 3 canonicos. Los dominios extra probados en v2.2
+        // v2.2.1: SOLO los canonicos. Los dominios extra probados en v2.2
         // (awish/flaswish/vibuxer/playerwish) devolvian basura (401/404/452b)
         // y en QuickJS cada uno es 30s de riesgo de cuelgue sin aborto.
-        // v2.3: hanerix PRIMERO. Forense HAR del usuario + sandbox: la pagina
-        // trampa de hglink.to ("Page is loading", 452b) redirige por JS a
-        // hanerix.com/e/{id} y hanerix es el unico espejo que sirvio pagina
-        // con m3u8 (strwish/streamwish.to son trampa casi siempre). Con
-        // hanerix primero se ahorran 2 fetches de trampa por embed.
+        // v2.3: hanerix primero (pagina trampa de hglink "Page is loading").
+        // v1.3: audinifer.com PRIMERO. HAR del usuario del 26-12-19 (repo
+        // Testing-HAR-files): el front vivo actual de StreamWish es
+        // audinifer.com - hgcloud.to/e/{id} sirve un shell "Loading" sin
+        // m3u8 y redirige por JS a audinifer, que entrega el packer con los
+        // links hls2/hls4 verificados en reproduccion real.
+        mirrors.push("https://audinifer.com/e/" + idMatch[1]);
         mirrors.push("https://hanerix.com/e/" + idMatch[1]);
         mirrors.push("https://strwish.com/e/" + idMatch[1]);
         mirrors.push("https://streamwish.to/e/" + idMatch[1]);
@@ -1528,7 +1554,7 @@ function resolveStreamWish(url, refererUrl) {
             }
             var finalUrl = res.url || curUrl;
             return textWithTimeout(res, NETWORK_TIMEOUT).then(function(html) {
-                var streamUrl = extractStreamWishM3u8(html);
+                var streamUrl = extractStreamWishM3u8(html, finalUrl);
                 if (streamUrl) {
                     if (streamUrl.indexOf("//") === 0) streamUrl = "https:" + streamUrl;
                     var hdrs = { "User-Agent": USER_AGENT, "Referer": finalUrl };
