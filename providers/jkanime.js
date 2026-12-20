@@ -1,8 +1,44 @@
 /**
  * Provider: JKAnime (Anime Series, Películas, Donghua)
  * Motor: AniList GraphQL + Algoritmo Universal Split-Cour y Continuo
- * Resolvers: Desu (1080p), VidHide, StreamWish (playerwish / hgcloud), Filemoon, Mixdrop, MP4Upload, Streamtape
+ * Resolvers: Desu (1080p), Tengu, VOE (blob rot13), StreamWish (audinifer/hanerix/strwish),
+ *            Mixdrop, MP4Upload, Streamtape, Filemoon
  * Versión Restaurada y Estable: Basada en la arquitectura del 8 de Noviembre (100% Firestick / NuvioTV Safe)
+ * v2.10-HARFIX (2026-12): Diagnóstico con los 11 HARs reales del usuario
+ *   (repo Testing-HAR-files, captura 26-12-19 de black-clover-2nd-season/12).
+ *   Corrige 4 fallos medidos contra el tráfico real:
+ *   1) STREAMWISH: hgcloud.to/e/{code} ya no sirve el m3u8 - devuelve una
+ *      página trampa "Loading" (819b) cuyo main.js ofuscado redirige por JS
+ *      a audinifer.com/e/{code}. Cadena de espejos nueva con audinifer
+ *      PRIMERO (front vivo, verificado 200 con packer), luego hanerix ->
+ *      strwish -> streamwish.to. En la página resuelta se prefiere el link
+ *      RELATIVO hls4 ("/stream/...", el que el navegador real reprodujo)
+ *      sobre el absoluto hls2 (premilkyway), con fallback al absoluto si el
+ *      relativo no verifica.
+ *   2) VOE: resuelto de verdad. voe.sx/e/{code} devuelve hoy una página
+ *      redirect JS (755b) -> window.location.href a un dominio worker
+ *      (allisonargueworker.com). Ahí el config vive en un blob
+ *      <script type="application/json">["..."]</script> que decodifica con
+ *      rot13 -> quitar delimitadores (@$ ^^ ~@ %? *~ !! #&) -> base64 ->
+ *      cada byte -3 -> invertir -> base64 -> JSON con "source" m3u8. Motor
+ *      portado de sololatino v2.4 y validado byte-a-byte contra el HAR: el
+ *      source decodificado es EXACTAMENTE el m3u8 que reprodujo el
+ *      navegador (engine/hls2-c/.../master.m3u8). Ojo: la página trae un
+ *      decoy var source=bigbuckbunny que se ignora.
+ *   3) STREAMTAPE: la regex v2.9 perdía el token y entregaba una URL
+ *      corrupta (get_videod?id=, 404). El HTML real asigna el link con DOS
+ *      substring encadenados ('xcd?id=...').substring(2).substring(1) y el
+ *      primer assignment es un decoy. Ahora se recorren TODAS las
+ *      asignaciones, se aplican las 2 substring y se valida
+ *      get_video?id=...&expires=&ip=&token=, ganando la última válida
+ *      (semántica del navegador: la última asignación gana).
+ *   4) Presupuesto: /jkplayer/c1 (wrapper iframe de jkanime, sin stream
+ *      propio) se excluye del umRegex (antes quemaba 1 fetch muerto por
+ *      episodio); bysekoeze.com (Filemoon), dsvplay.com (Doodstream) y
+ *      savefiles.com van a la lista de saltados por dominio muerto o sin
+ *      stream (NXDOMAIN/SERVFAIL verificado por DNS global). Referer del
+ *      motor Desu corregido a https://jkanime.net/ + Origin (headers
+ *      exactos del HAR en nika/tengu.playmudos.com y cdn*.ducvomes.com).
  * v2.9-FINAL (2026-11): Base v2.6-diag (la que dio 5 streams / 4 vivos en el audit
  *   260822 S1E1) + 4 mejoras quirúrgicas SIN tocar el pipeline de slugs:
  *   1) umRegex de jkplayer restaurado y ampliado: /jkplayer/<player>(.php)?<cola>
@@ -22,7 +58,7 @@
  *   Todo helper que lo usa rechaza al instante y el provider devuelve 0 streams SOLO en TV.
  *   Ahora: si no hay timer (TV), fetch directo con presupuesto global Date.now();
  *   si hay timer (Hermes móvil / PC / Node), se conserva el timeout por llamada.
- *   Marcador de versión: buscar en logcat tag "Plugin:jkanime" el texto [JKAnime][v2.9-final].
+ *   Marcador de versión: buscar en logcat tag "Plugin:jkanime" el texto [JKAnime][v2.10].
  *   DIAGNOSTICO: esta build escribe TODO por console.error (nivel Error de logcat),
  *   porque NuvioTV/FireOS silencia los mensajes Debug (console.log) en release.
  * v2.5-SLUGFIX (2026-11): Corrige 3 bugs de resolución de slug (fallaba en TODOS los
@@ -578,7 +614,7 @@ function searchJKAnime(query) {
     return Promise.all([
         fetchWithTimeout(apiUrl, { headers: DEFAULT_HEADERS }, 2500)
             .then(function(res) {
-                if (!res || !res.ok) { console.error("[JKAnime][v2.9-final] search API HTTP " + (res ? res.status : "null") + " q='" + query + "'"); return null; }
+                if (!res || !res.ok) { console.error("[JKAnime][v2.10] search API HTTP " + (res ? res.status : "null") + " q='" + query + "'"); return null; }
                 return jsonWithTimeout(res, 2500);
             })
             .then(function(json) {
@@ -598,7 +634,7 @@ function searchJKAnime(query) {
             .catch(function() {}),
         fetchWithTimeout(searchUrl, { headers: DEFAULT_HEADERS }, 2500)
             .then(function(res) {
-                if (!res || !res.ok) { console.error("[JKAnime][v2.9-final] search HTML HTTP " + (res ? res.status : "null") + " q='" + query + "'"); return ""; }
+                if (!res || !res.ok) { console.error("[JKAnime][v2.10] search HTML HTTP " + (res ? res.status : "null") + " q='" + query + "'"); return ""; }
                 return textWithTimeout(res, 2500);
             })
             .then(function(html) {
@@ -619,7 +655,7 @@ function searchJKAnime(query) {
         for (var i = 0; i < htmlSlugs.length; i++) {
             if (out.indexOf(htmlSlugs[i]) === -1) out.push(htmlSlugs[i]);
         }
-        console.error("[JKAnime][v2.9-final] search '" + query + "': api=" + apiSlugs.length + " html=" + htmlSlugs.length + " total=" + out.length);
+        console.error("[JKAnime][v2.10] search '" + query + "': api=" + apiSlugs.length + " html=" + htmlSlugs.length + " total=" + out.length);
         return out;
     });
 }
@@ -631,42 +667,94 @@ function searchJKAnime(query) {
 function resolveStreamWish(url) {
     var targetUrl = url;
     // Soporte seguro de mirrors activos para StreamWish
-    if (targetUrl.indexOf("hlswish.com") !== -1 || targetUrl.indexOf("hglink.to") !== -1 || targetUrl.indexOf("flaswish.com") !== -1) {
-        var idMatch = targetUrl.match(/\/(?:e|f|v)\/([a-zA-Z0-9]+)/);
-        if (idMatch) targetUrl = "https://playerwish.com/e/" + idMatch[1];
-    } else if (targetUrl.indexOf("/f/") !== -1 || targetUrl.indexOf("/v/") !== -1) {
+    if (targetUrl.indexOf("/f/") !== -1 || targetUrl.indexOf("/v/") !== -1) {
         targetUrl = targetUrl.replace("/f/", "/e/").replace("/v/", "/e/");
     }
 
-    return fetchWithTimeout(targetUrl, {
-        headers: { "User-Agent": USER_AGENT, "Referer": targetUrl },
-        redirect: "follow"
-    }, 2800)
-    .then(function(res) { return res ? textWithTimeout(res, 3000) : ""; })
-    .then(function(html) {
-        var direct = html.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
-        if (direct) {
-            return probeM3u8Quality(direct[1], { "User-Agent": USER_AGENT, "Referer": targetUrl }).then(function(q) {
-                return { url: direct[1], serverName: "StreamWish", quality: q, headers: { "User-Agent": USER_AGENT, "Referer": targetUrl } };
-            });
+    // v2.10: cadena de espejos del HAR real (26-12-19). hgcloud.to ya NO
+    // sirve la pagina con packer: devuelve un shell "Loading" (819b) que
+    // redirige por JS a audinifer.com, el front vivo actual. Orden nuevo:
+    // audinifer (front verificado con m3u8) -> hanerix -> strwish ->
+    // streamwish.to. Si el embed ya apunta directo a un espejo vivo se
+    // respeta como primera opcion.
+    var idMatch = targetUrl.match(/\/(?:e|f|v)\/([a-zA-Z0-9]+)/);
+    var candidates = [];
+    var isTrap = targetUrl.indexOf("hgcloud") !== -1 || targetUrl.indexOf("hglink") !== -1;
+    if (!isTrap) candidates.push(targetUrl);
+    if (idMatch) {
+        var code = idMatch[1];
+        var mirrors = [
+            "https://audinifer.com/e/" + code,
+            "https://hanerix.com/e/" + code,
+            "https://strwish.com/e/" + code,
+            "https://streamwish.to/e/" + code
+        ];
+        for (var mi = 0; mi < mirrors.length; mi++) {
+            if (candidates.indexOf(mirrors[mi]) === -1) candidates.push(mirrors[mi]);
         }
+    }
+    if (candidates.length === 0) candidates.push(targetUrl);
 
-        var unpacked = unpackFromHtml(html);
-        if (unpacked) {
-            var m3u8 = unpacked.match(/https?:\/\/[^"'\s<>\\]+\.m3u8[^"'\s<>]*/i);
-            if (m3u8) {
-                return probeM3u8Quality(m3u8[0], { "User-Agent": USER_AGENT, "Referer": targetUrl }).then(function(q) {
-                    return { url: m3u8[0], serverName: "StreamWish", quality: q, headers: { "User-Agent": USER_AGENT, "Referer": targetUrl } };
-                });
-            }
+    function swPickCandidates(html, pageUrl) {
+        // v2.10: en la pagina del espejo el unpack revela
+        // links={"hls4":"/stream/..."(relativa, la que reproduce el
+        // navegador), "hls3":".../master.txt", "hls2":"https://..."}. Se
+        // devuelven en orden: hls4 relativa resuelta contra el origin ->
+        // primer m3u8 absoluto -> resto de absolutas (max 3).
+        var out = [];
+        if (!html) return out;
+        var cleanHtml = html.replace(/\\\//g, "/");
+        var direct = cleanHtml.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
+        if (direct && direct[1].indexOf("http") === 0) out.push(direct[1]);
+        var unpacked = unpackFromHtml(html) || "";
+        var origin = "";
+        var om = pageUrl.match(/^(https?:\/\/[^\/]+)/i);
+        if (om) origin = om[1];
+        var rel = unpacked.match(/["']hls4["']\s*:\s*["'](\/[^"']+\.m3u8[^"']*)["']/i);
+        if (rel && origin && out.indexOf(origin + rel[1]) === -1) out.push(origin + rel[1]);
+        var re = /https?:\/\/[^"'\s<>\\]+\.m3u8[^"'\s<>]*/gi, mm;
+        while ((mm = re.exec(unpacked)) !== null) {
+            if (out.indexOf(mm[0]) === -1) out.push(mm[0]);
+            if (out.length >= 3) break;
         }
-        return null;
-    })
-    .catch(function() { return null; });
+        return out;
+    }
+
+    function tryCandidate(idx) {
+        if (idx >= candidates.length) return Promise.resolve(null);
+        var curUrl = candidates[idx];
+        return fetchWithTimeout(curUrl, {
+            headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" },
+            redirect: "follow"
+        }, 2800)
+        .then(function(res) { return res ? textWithTimeout(res, 3000) : ""; })
+        .then(function(html) {
+            if (!html) return null;
+            var finalUrl = curUrl;
+            var picks = swPickCandidates(html, finalUrl);
+            if (picks.length === 0) return null;
+            return probeM3u8Quality(picks[0], { "User-Agent": USER_AGENT, "Referer": finalUrl })
+                .then(function(q) {
+                    if (q) return { url: picks[0], serverName: "StreamWish", quality: q, headers: { "User-Agent": USER_AGENT, "Referer": finalUrl } };
+                    if (picks.length < 2) return null;
+                    return probeM3u8Quality(picks[1], { "User-Agent": USER_AGENT, "Referer": finalUrl }).then(function(q2) {
+                        if (!q2) return null;
+                        return { url: picks[1], serverName: "StreamWish", quality: q2, headers: { "User-Agent": USER_AGENT, "Referer": finalUrl } };
+                    });
+                });
+        })
+        .then(function(result) {
+            if (result) return result;
+            return tryCandidate(idx + 1);
+        })
+        .catch(function() { return tryCandidate(idx + 1); });
+    }
+
+    return tryCandidate(0);
 }
 
 function resolveFilemoon(url) {
-    return fetchWithTimeout(url, { headers: { "User-Agent": USER_AGENT, "Referer": url }, redirect: "follow" }, 2800)
+    return fetchWithTimeout(url, { headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" }, redirect: "follow" }, 2800)
         .then(function(res) { return res ? textWithTimeout(res, 3000) : ""; })
         .then(function(html) {
             var direct = html.match(/(?:file|sources|src)\s*:\s*["']([^"']+\.m3u8[^"']*)["']/i);
@@ -776,12 +864,158 @@ function resolveStreamtape(url) {
     return fetchWithTimeout(targetUrl, { headers: { "User-Agent": USER_AGENT, "Referer": targetUrl }, redirect: "follow" }, 2500)
         .then(function(res) { return res ? textWithTimeout(res, 3000) : ""; })
         .then(function(html) {
-            var match = html.match(/document\.getElementById\(['"](?:robotlink|ideoolink|noroot)['"]\)\.innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*(?:\(['"]([^'"]+)['"]\)\.substring\((\d+)\)|['"]([^'"]+)['"])/i);
-            if (match) {
-                var p2 = (match[2] && match[3]) ? match[2].substring(parseInt(match[3], 10)) : (match[4] || "");
-                var full = match[1] + p2;
-                if (full.indexOf("//") === 0) full = "https:" + full;
-                return { url: full, serverName: "Streamtape", quality: "720p", headers: { "User-Agent": USER_AGENT, "Referer": targetUrl } };
+            // v2.10 (HAR 26-12-19): el HTML real asigna el link con DOS
+            // substring encadenadas: ('xcd?id=...').substring(2).substring(1)
+            // y hay VARIAS asignaciones (ideoolink x3, robotlink x2) donde
+            // las primeras son decoys con prefijos falsos ('xcdbid',
+            // 'xnftbid'). Se recorren TODAS, se aplican las 2 substring y
+            // solo se acepta una URL completa get_video?id=...&expires=&ip=
+            // &token=. Gana la ULTIMA valida (semantica del navegador).
+            var rx = /getElementById\(['"](?:robotlink|ideoolink|noroot|botlink)['"]\)\.innerHTML\s*=\s*['"]([^'"]+)['"]\s*\+\s*(?:''\s*\+\s*)?\(\s*['"]([^'"]+)['"]\s*\)\.substring\((\d+)\)(?:\.substring\((\d+)\))?/gi;
+            var m, best = null;
+            while ((m = rx.exec(html)) !== null) {
+                var p2 = m[2].substring(parseInt(m[3], 10));
+                if (m[4]) p2 = p2.substring(parseInt(m[4], 10));
+                var full = m[1] + p2;
+                if (/get_video\?id=[a-zA-Z0-9]+&expires=\d+&ip=[^&]+&token=/i.test(full)) best = full;
+            }
+            if (best) {
+                if (best.indexOf("//") === 0) best = "https:" + best;
+                else if (best.indexOf("http") !== 0) best = "https://streamtape.com" + (best.charAt(0) === "/" ? "" : "/") + best;
+                return { url: best, serverName: "Streamtape", quality: "720p", headers: { "User-Agent": USER_AGENT, "Referer": targetUrl } };
+            }
+            return null;
+        })
+        .catch(function() { return null; });
+}
+
+// ==========================================
+// 5b. MOTOR VOE (blob application/json, portado de sololatino v2.4)
+// ==========================================
+
+// rot13 sobre [A-Za-z]
+function rot13(str) {
+    var out = "";
+    for (var i = 0; i < str.length; i++) {
+        var c = str.charCodeAt(i);
+        if (c >= 65 && c <= 90) c = ((c - 65 + 13) % 26) + 65;
+        else if (c >= 97 && c <= 122) c = ((c - 97 + 13) % 26) + 97;
+        out += String.fromCharCode(c);
+    }
+    return out;
+}
+
+// base64 -> Uint8Array (ES5, tolera urlsafe y padding perdido)
+function decodeB64ToBytes(b64) {
+    var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    var str = String(b64).replace(/-/g, "+").replace(/_/g, "/").replace(/[^A-Za-z0-9+/=]/g, "").replace(/[=]+$/, "");
+    if (str.length % 4 === 1) return new Uint8Array(0);
+    var output = [];
+    for (var bc = 0, bs = 0, buffer, idx = 0; buffer = str.charAt(idx++); ~buffer && (bs = bc % 4 ? bs * 64 + buffer : buffer, bc++ % 4) ? output.push(255 & bs >> (-2 * bc & 6)) : 0) {
+        buffer = chars.indexOf(buffer);
+    }
+    return new Uint8Array(output);
+}
+
+function utf8BytesToString(bytes) {
+    var str = "", i = 0;
+    while (i < bytes.length) {
+        var b1 = bytes[i++];
+        if (b1 < 0x80) str += String.fromCharCode(b1);
+        else if (b1 > 0xbf && b1 < 0xe0) {
+            var b2 = bytes[i++];
+            str += String.fromCharCode(((b1 & 0x1f) << 6) | (b2 & 0x3f));
+        } else if (b1 > 0xdf && b1 < 0xf0) {
+            var b2 = bytes[i++], b3 = bytes[i++];
+            str += String.fromCharCode(((b1 & 0x0f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f));
+        } else {
+            var b2 = bytes[i++], b3 = bytes[i++], b4 = bytes[i++];
+            var code = (((b1 & 0x07) << 18) | ((b2 & 0x3f) << 12) | ((b3 & 0x3f) << 6) | (b4 & 0x3f)) - 0x10000;
+            str += String.fromCharCode(0xd800 + (code >> 10), 0xdc00 + (code & 0x3ff));
+        }
+    }
+    return str;
+}
+
+// Cadena verificada contra el HAR del usuario (26-12-19): el config de voe
+// vive en un blob <script type="application/json">["..."]</script> y se
+// decodifica rot13 -> quitar delimitadores (@$ ^^ ~@ %? *~ !! #&) ->
+// base64 -> cada byte -3 -> invertir -> base64 -> JSON con "source" m3u8.
+function decodeVoeBlob(blob) {
+    var s = rot13(String(blob || ""));
+    var delims = ["@$", "^^", "~@", "%?", "*~", "!!", "#&"];
+    for (var d = 0; d < delims.length; d++) {
+        s = s.split(delims[d]).join("_");
+    }
+    s = s.split("_").join("");
+    var step1 = decodeB64ToBytes(s);
+    if (!step1.length) return "";
+    var shifted = "";
+    for (var i = 0; i < step1.length; i++) {
+        shifted += String.fromCharCode(step1[i] - 3);
+    }
+    var rev = "";
+    for (var r = shifted.length - 1; r >= 0; r--) {
+        rev += shifted.charAt(r);
+    }
+    var step2 = decodeB64ToBytes(rev);
+    if (!step2.length) return "";
+    return utf8BytesToString(step2);
+}
+
+// Extrae el m3u8 real del config (con fallback regex si JSON.parse falla).
+// Ignora el decoy var source=bigbuckbunny (fuera del JSON).
+function voeSourceFromConfig(configJson) {
+    if (!configJson) return null;
+    try {
+        var cfg = JSON.parse(configJson);
+        if (cfg && cfg.source && cfg.source.indexOf("http") === 0) return cfg.source;
+        if (cfg && cfg.file && cfg.file.indexOf("http") === 0) return cfg.file;
+    } catch (eP) {}
+    var m = configJson.match(/"source"\s*:\s*"([^"]+)"/) || configJson.match(/"(?:file|url)"\s*:\s*"(https?:[^"]+\.m3u8[^"]*)"/);
+    return m ? m[1].replace(/\\\//g, "/") : null;
+}
+
+// v2.10: resolver VOE nativo. Flujo HAR-verified:
+//   voe.sx/e/{code} (755b, redirect JS) -> window.location.href al dominio
+//   worker (allisonargueworker.com/...) -> blob application/json ->
+//   decodeVoeBlob -> "source" m3u8 (engine/hls2-c). Sin gate ALTCHA en el
+//   landing actual (blob "directo").
+function resolveVoe(url) {
+    function extractBlobFromHtml(html) {
+        if (!html) return null;
+        var blobM = html.match(/<script type="application\/json">\["([^"]+)"\]<\/script>/);
+        if (blobM) {
+            var cfg = decodeVoeBlob(blobM[1]);
+            var src = voeSourceFromConfig(cfg);
+            if (src) return src;
+        }
+        return null;
+    }
+
+    return fetchWithTimeout(url, { headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" }, redirect: "follow" }, 2800)
+        .then(function(res) { return res ? textWithTimeout(res, 3000) : ""; })
+        .then(function(html) {
+            if (!html) return null;
+            var src = extractBlobFromHtml(html);
+            if (src) {
+                return probeM3u8Quality(src, { "User-Agent": USER_AGENT, "Referer": url }, "720p").then(function(q) {
+                    return q ? { url: src, serverName: "VOE", quality: q, headers: { "User-Agent": USER_AGENT, "Referer": url } } : null;
+                });
+            }
+            // v2.10: redirect JS de voe.sx (pago de ddos-guard). Un solo hop.
+            var jsRedir = html.match(/window\.location(?:\.href)?\s*=\s*['"]([^'"]+)['"]/) ||
+                          html.match(/window\.location\.replace\(\s*['"]([^'"]+)['"]/);
+            if (jsRedir && jsRedir[1].indexOf("http") === 0) {
+                return fetchWithTimeout(jsRedir[1], { headers: { "User-Agent": USER_AGENT, "Referer": url }, redirect: "follow" }, 2800)
+                    .then(function(res2) { return res2 ? textWithTimeout(res2, 3000) : ""; })
+                    .then(function(html2) {
+                        var src2 = extractBlobFromHtml(html2);
+                        if (!src2) return null;
+                        return probeM3u8Quality(src2, { "User-Agent": USER_AGENT, "Referer": jsRedir[1] }, "720p").then(function(q) {
+                            return q ? { url: src2, serverName: "VOE", quality: q, headers: { "User-Agent": USER_AGENT, "Referer": jsRedir[1] } } : null;
+                        });
+                    });
             }
             return null;
         })
@@ -789,14 +1023,17 @@ function resolveStreamtape(url) {
 }
 
 function resolveDesuMagi(url) {
+    // v2.10: headers EXACTOS del HAR para nika/tengu.playmudos.com y los
+    // segmentos cdn*.ducvomes.com: Referer https://jkanime.net/ + Origin.
+    var jkHeaders = { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/", "Origin": BASE_URL };
     return fetchWithTimeout(url, { headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" }, redirect: "follow" }, 2800)
         .then(function(res) { return res ? textWithTimeout(res, 3000) : ""; })
         .then(function(html) {
             var m3u8Match = html.match(/https?:\/\/[^"'\s\\]+playmudos\.com\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i) ||
                             html.match(/https?:\/\/[^"'\s\\]+\.m3u8[^"'\s\\]*/i);
             if (m3u8Match) {
-                return probeM3u8Quality(m3u8Match[0], { "User-Agent": USER_AGENT, "Referer": url }, "1080p").then(function(q) {
-                    return { url: m3u8Match[0], serverName: "Desu", quality: q || "1080p", headers: { "User-Agent": USER_AGENT, "Referer": url } };
+                return probeM3u8Quality(m3u8Match[0], jkHeaders, "1080p").then(function(q) {
+                    return { url: m3u8Match[0], serverName: "Desu", quality: q || "1080p", headers: jkHeaders };
                 });
             }
             return null;
@@ -834,7 +1071,9 @@ function resolveGenericEmbed(url) {
 function dispatchResolver(url) {
     if (!url) return Promise.resolve(null);
     var u = url.toLowerCase();
-    if (u.indexOf("streamwish") !== -1 || u.indexOf("hlswish") !== -1 || u.indexOf("strwish") !== -1 || u.indexOf("hglink") !== -1 || u.indexOf("hgcloud") !== -1 || u.indexOf("flaswish") !== -1 || u.indexOf("playerwish") !== -1) return resolveStreamWish(url);
+    if (u.indexOf("streamwish") !== -1 || u.indexOf("hlswish") !== -1 || u.indexOf("strwish") !== -1 || u.indexOf("hglink") !== -1 || u.indexOf("hgcloud") !== -1 || u.indexOf("flaswish") !== -1 || u.indexOf("playerwish") !== -1 || u.indexOf("audinifer") !== -1) return resolveStreamWish(url);
+    // v2.10: VOE resuelto nativo (redirect JS + blob application/json).
+    if (u.indexOf("voe") !== -1) return resolveVoe(url);
     // Byse exige fingerprint de navegador + PoW captcha: filtrar ANTES de gastar peticiones
     if (u.indexOf("byse") !== -1 || u.indexOf("bysekoze") !== -1) return Promise.resolve(null);
     if (u.indexOf("filemoon") !== -1) return resolveFilemoon(url);
@@ -843,16 +1082,17 @@ function dispatchResolver(url) {
     if (u.indexOf("mp4upload") !== -1) return resolveMp4upload(url);
     if (u.indexOf("streamtape") !== -1) return resolveStreamtape(url);
     if (u.indexOf("/jkplayer/") !== -1 || u.indexOf("playmudos") !== -1) return resolveDesuMagi(url);
-    // v2.9: hosts desconocidos -> intento genérico. Los hosts de descarga directa se
-    // saltan para no gastar peticiones (su HTML no contiene m3u8/mp4 de stream).
-    if (u.indexOf("mediafire") !== -1 || u.indexOf("mega.nz") !== -1 || u.indexOf("mega.io") !== -1 || u.indexOf("1fichier") !== -1) return Promise.resolve(null);
+    // Hosts sin stream: descargas directas + dominios muertos verificados
+    // con DNS global (26-12-19): bysekoeze.com (Filemoon) NXDOMAIN,
+    // dsvplay.com (Doodstream) SERVFAIL, savefiles.com sin player (3375b).
+    if (u.indexOf("mediafire") !== -1 || u.indexOf("mega.nz") !== -1 || u.indexOf("mega.io") !== -1 || u.indexOf("1fichier") !== -1 || u.indexOf("dsvplay") !== -1 || u.indexOf("savefiles") !== -1) return Promise.resolve(null);
     return resolveGenericEmbed(url);
 }
 
 function extractStreamsFromEpisodePage(pageUrl) {
     return fetchWithTimeout(pageUrl, { headers: DEFAULT_HEADERS }, 2800)
         .then(function(res) {
-            if (!res || !res.ok) { console.error("[JKAnime][v2.9-final] pagina HTTP " + (res ? res.status : "null") + " url=" + pageUrl); return ""; }
+            if (!res || !res.ok) { console.error("[JKAnime][v2.10] pagina HTTP " + (res ? res.status : "null") + " url=" + pageUrl); return ""; }
             return textWithTimeout(res, 3000);
         })
         .then(function(html) {
@@ -877,10 +1117,12 @@ function extractStreamsFromEpisodePage(pageUrl) {
                 if (d && d.indexOf("http") === 0) rawEmbeds.push(d);
             }
 
-            // v2.9: cualquier player interno de jkanime (um, umv, uk, um2, asp...), con o
+            // v2.9: cualquier player interno de jkanime (um, umv, tengu...), con o
             // sin .php. La v2.8-full exigía "\.php\?" y las URLs reales son /jkplayer/um?e=...
             // (sin .php): por eso se perdían los streams Desu 1080p.
-            var umRegex = /https?:\/\/jkanime\.net\/jkplayer\/[a-z0-9_]{1,12}(?:\.php)?[^\s"'<>]*/gi, umMatch;
+            // v2.10: se excluye c1 (wrapper iframe de los externos; su URL real
+            // ya viene en var servers y el c1 solo quema un fetch muerto).
+            var umRegex = /https?:\/\/jkanime\.net\/jkplayer\/(?!c1)[a-z0-9_]{1,12}(?:\.php)?[^\s"'<>]*/gi, umMatch;
             while ((umMatch = umRegex.exec(html)) !== null) {
                 rawEmbeds.push(umMatch[0].replace(/&amp;/g, "&"));
             }
@@ -893,7 +1135,7 @@ function extractStreamsFromEpisodePage(pageUrl) {
             }
 
             if (uniqueEmbeds.length === 0) {
-                if (html.length > 0) console.error("[JKAnime][v2.9-final] pagina 200 sin embeds (html=" + html.length + " chars) url=" + pageUrl);
+                if (html.length > 0) console.error("[JKAnime][v2.10] pagina 200 sin embeds (html=" + html.length + " chars) url=" + pageUrl);
                 return [];
             }
 
@@ -902,10 +1144,10 @@ function extractStreamsFromEpisodePage(pageUrl) {
                 return dispatchResolver(embedUrl)
                     .then(function(res) {
                         if (!res || !res.url) {
-                            console.error("[JKAnime][v2.9-final] resolver " + hostTag + " -> SIN resultado");
+                            console.error("[JKAnime][v2.10] resolver " + hostTag + " -> SIN resultado");
                             return null;
                         }
-                        console.error("[JKAnime][v2.9-final] resolver " + hostTag + " -> OK " + res.serverName + " " + (res.quality || "?"));
+                        console.error("[JKAnime][v2.10] resolver " + hostTag + " -> OK " + res.serverName + " " + (res.quality || "?"));
                         var q = res.quality || "720p";
                         return {
                             name: "JKAnime",
@@ -916,7 +1158,7 @@ function extractStreamsFromEpisodePage(pageUrl) {
                         };
                     })
                     .catch(function(eR) {
-                        console.error("[JKAnime][v2.9-final] resolver " + hostTag + " -> EXCEPCION " + (eR && eR.message ? eR.message : ""));
+                        console.error("[JKAnime][v2.10] resolver " + hostTag + " -> EXCEPCION " + (eR && eR.message ? eR.message : ""));
                         return null;
                     });
             });
@@ -962,7 +1204,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
     START_TS = tvNow();
     var mt = String(mediaType || "").toLowerCase();
     var isMovie = (mt === "movie" || mt === "pelicula");
-    console.error("[JKAnime][v2.9-final] getStreams tmdbId=" + tmdbId + " type=" + mt + " s=" + season + " e=" + episode + " timer=" + HAS_TIMER);
+    console.error("[JKAnime][v2.10] getStreams tmdbId=" + tmdbId + " type=" + mt + " s=" + season + " e=" + episode + " timer=" + HAS_TIMER);
     var sParsed = parseInt(season, 10);
     var sNum = isNaN(sParsed) ? 1 : sParsed;
     var eNum = isMovie ? 1 : (parseInt(episode, 10) || 1);
@@ -985,7 +1227,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
                 }
             }
             if (!isAnimation) {
-                console.error("[JKAnime][v2.9-final] TMDB sin genero 16 (animation). Se devuelve vacio.");
+                console.error("[JKAnime][v2.10] TMDB sin genero 16 (animation). Se devuelve vacio.");
                 return [];
             }
 
@@ -1001,7 +1243,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
                 }
             }
             if (!isAsianAnim) {
-                console.error("[JKAnime][v2.9-final] TMDB sin origen asiatico (lang=" + origLang + "). Se devuelve vacio.");
+                console.error("[JKAnime][v2.10] TMDB sin origen asiatico (lang=" + origLang + "). Se devuelve vacio.");
                 return [];
             }
 
@@ -1066,7 +1308,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
                 }
             }
 
-            console.error("[JKAnime][v2.9-final] TMDB ok: s1Count=" + s1Count + " effS=" + effectiveSeason + " effE=" + effectiveEpisode + " abs=" + absoluteEp + " keyword='" + searchKeyword + "'");
+            console.error("[JKAnime][v2.10] TMDB ok: s1Count=" + s1Count + " effS=" + effectiveSeason + " effE=" + effectiveEpisode + " abs=" + absoluteEp + " keyword='" + searchKeyword + "'");
 
             return Promise.all([
                 fetchAniListMapping(searchKeyword),
@@ -1097,7 +1339,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
                 return secondRound.then(function(nativeSlugs) {
 
                 var aniTarget = resolveUniversalTarget(aniListMedia, effectiveSeason, effectiveEpisode, absoluteEp, titles);
-                console.error("[JKAnime][v2.9-final] AniList=" + (aniListMedia ? aniListMedia.length : 0) + " items, nativos=" + nativeSlugs.length + ", target=" + (aniTarget && aniTarget.slug ? aniTarget.slug + " ep=" + aniTarget.targetEp : "NINGUNO"));
+                console.error("[JKAnime][v2.10] AniList=" + (aniListMedia ? aniListMedia.length : 0) + " items, nativos=" + nativeSlugs.length + ", target=" + (aniTarget && aniTarget.slug ? aniTarget.slug + " ep=" + aniTarget.targetEp : "NINGUNO"));
                 var candidateSlugs = [];
 
                 if (aniTarget && aniTarget.slug) {
@@ -1176,7 +1418,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
                 }
 
                 if (scoredSlugs.length === 0) {
-                    console.error("[JKAnime][v2.9-final] SIN slugs con score >= 35 de " + candidateSlugs.length + " candidatos");
+                    console.error("[JKAnime][v2.10] SIN slugs con score >= 35 de " + candidateSlugs.length + " candidatos");
                     return [];
                 }
 
@@ -1191,7 +1433,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
 
                 var diagTop = [];
                 for (var dt = 0; dt < scoredSlugs.length && dt < 5; dt++) diagTop.push(scoredSlugs[dt].slug + ":" + scoredSlugs[dt].score);
-                console.error("[JKAnime][v2.9-final] top slugs: " + (diagTop.length ? diagTop.join(" | ") : "NINGUNO"));
+                console.error("[JKAnime][v2.10] top slugs: " + (diagTop.length ? diagTop.join(" | ") : "NINGUNO"));
 
                 var pageUrlsToTry = [];
                 for (var sIdx = 0; sIdx < scoredSlugs.length; sIdx++) {
@@ -1243,7 +1485,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
                     }
                 }
 
-                console.error("[JKAnime][v2.9-final] intentando " + uniquePageUrls.length + " paginas. primeras: " + (uniquePageUrls.length ? uniquePageUrls.slice(0, 3).join(" ; ") : "-"));
+                console.error("[JKAnime][v2.10] intentando " + uniquePageUrls.length + " paginas. primeras: " + (uniquePageUrls.length ? uniquePageUrls.slice(0, 3).join(" ; ") : "-"));
 
                 function tryBatch(urls, batchSize, batchNum) {
                     if (!urls || urls.length === 0) return Promise.resolve([]);
@@ -1254,7 +1496,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
 
                     var batchPromises = currentBatch.map(function(url) {
                         return extractStreamsFromEpisodePage(url).then(function(r) {
-                            console.error("[JKAnime][v2.9-final] lote" + batchNum + ": " + url + " -> " + (r ? r.length : 0) + " streams");
+                            console.error("[JKAnime][v2.10] lote" + batchNum + ": " + url + " -> " + (r ? r.length : 0) + " streams");
                             return r;
                         });
                     });
@@ -1273,7 +1515,7 @@ function getStreams(tmdbId, mediaType, season, episode) {
             })
         })
         .catch(function(e) {
-            console.error("[JKAnime][v2.9-final] ERROR fatal: " + (e && e.message ? e.message : String(e)));
+            console.error("[JKAnime][v2.10] ERROR fatal: " + (e && e.message ? e.message : String(e)));
             return [];
         });
 }
