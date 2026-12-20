@@ -39,6 +39,32 @@
  *     Matrix resurrecciones -> Vimeos + VideoApp(->Vimeos); The Last of Us
  *     S1E1 -> Vimeos + VideoApp. Mapa de calidad por tags .urlset propio de
  *     cada servidor y probe RESOLUTION intactos.
+ *
+ * Cambios v2.4-NUVIOTV (2026-12) - torrents P2P + gate nuevo de Vimeos:
+ *  1) TORRENTS P2P (misma via que cinecalidad v3.0): ademas de /player, se
+ *     consulta /api/rest/downloads?post_id=<id> y los magnets "utorrent" se
+ *     exponen como streams P2P del motor Nuvio (url: magnet:?xt=urn:btih...).
+ *     Entradas mega.nz / 1fichier / mediafire / megaup / transfer.it se
+ *     omiten (no reproducibles en Nuvio). Se ordenan WEB-DL 4K HDR >
+ *     WEB-DL 1080p > 1080p > 720p/DVDRip y se exponen los mejores 3.
+ *     Funciona igual para peliculas (post de la movie) y episodios (post_id
+ *     del episodio; verificado The Last of Us S1E1 -> magnet BluRay 1080p).
+ *     Rescata estrenos sin servidores online: Ray Gunn (2026) tenia /player
+ *     vacio y ahora entrega WEB-DL 1080p 6.07 GB + 1080p 2.92 GB + DVDRip
+ *     720p 1.49 GB (magnets reales con trackers openbittorrent/opentrackr).
+ *  2) FIX CRITICO VIMEOS: desde 2026-12 el embed-<code>.html ya NO devuelve
+ *     el m3u8 en el primer GET; devuelve un formulario oculto pre-firmado
+ *     (op / file_code / pg_challenge / pg_credential / pg_context /
+ *     pg_retry_ticket) que se reenvia por POST a la misma URL. El POST
+ *     responde el player con window.xvsPlayback = {"url": master.m3u8
+ *     firmada, "credential": <64hex>}; el m3u8 exige cabecera
+ *     X-XVS-Playback con esa credential (sin ella el CDN responde 403).
+ *     Verificado en vivo: master con 4 variantes (360/480/720/1080) y audio
+ *     dual es/en. Si el gate se retira queda el CASO B (player directo).
+ *  3) DEDUPE final por URL exacta (ni magnets ni m3u8 repetidos).
+ *  4) Runtime intacto: HAS_TIMER (QuickJS sin setTimeout), presupuesto
+ *     global 45s, timeout tambien sobre el cuerpo, contrato garantizado
+ *     (getStreams SIEMPRE resuelve a Array).
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -47,7 +73,7 @@ var API_URL = BASE_URL + "/api/rest";
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 var NETWORK_TIMEOUT = 2500;
 
-var LOG_TAG = "[Hackstore][v2.3]";
+var LOG_TAG = "[Hackstore][v2.4]";
 
 var DEFAULT_HEADERS = {
     "User-Agent": USER_AGENT,
@@ -462,25 +488,165 @@ function getServerLabel(url) {
 // 4. RESOLVERS DE STREAMING (PROMESAS PURAS, tolerantes a res null)
 // ==========================================
 
-function resolveVimeos(url) {
-    return fetchWithTimeout(url, {
-        headers: { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" },
-        redirect: "follow"
-    }, 2500)
-    .then(function(res) { return (res && res.ok) ? textWithTimeout(res, 2500) : ""; })
-    .then(function(html) {
-        if (!html) return null;
-        var streamUrl = extractM3u8FromHtml(html);
-        if (!streamUrl) return null;
+// --- v2.4: helpers del gate pg_challenge de Vimeos (port de cinecalidad v3.0) ---
 
-        var headers = { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" };
-        return probeM3u8Quality(streamUrl, headers).then(function(q) {
+function decodeEntities(str) {
+    if (!str) return "";
+    return str.replace(/&amp;/g, "&").replace(/&#0?39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">");
+}
+
+function extractChallengeFields(html) {
+    var fields = [];
+    var re = /<input[^>]*name=["']([^"']+)["'][^>]*value=["']([^"']*)["'][^>]*>/gi;
+    var m;
+    while ((m = re.exec(html)) !== null) {
+        var name = m[1];
+        if (name === "op" || name === "file_code" || name.indexOf("pg_") === 0) {
+            fields.push({ name: name, value: decodeEntities(m[2]) });
+        }
+    }
+    return fields;
+}
+
+function encodeFormBody(fields) {
+    var parts = [];
+    for (var i = 0; i < fields.length; i++) {
+        parts.push(encodeURIComponent(fields[i].name) + "=" + encodeURIComponent(fields[i].value));
+    }
+    return parts.join("&");
+}
+
+function extractXvsGrant(html) {
+    // window.xvsPlayback = XVSPlaybackGuard.create({"url":"...master.m3u8?...","credential":"<64hex>"})
+    var credMatch = html.match(/"credential"\s*:\s*"([0-9a-f]{64})"/i);
+    var urlMatch = html.match(/"url"\s*:\s*"(https:\/\/[^"]+\.m3u8[^"]*)"/i);
+    if (credMatch && urlMatch) {
+        return { url: urlMatch[1].replace(/\\/g, ""), credential: credMatch[1] };
+    }
+    return null;
+}
+
+function probeVimeosHealth(m3u8Url, headers) {
+    var fastQ = detectQualityFromUrl(m3u8Url);
+
+    function attempt(n) {
+        return fetchWithTimeout(m3u8Url, { headers: headers, redirect: "follow" }, 2500)
+        .then(function(res) {
+            if (res && res.ok) {
+                return textWithTimeout(res, 2500).then(function(text) {
+                    if (!text) return { alive: true, uncertain: true, quality: fastQ || "720p" };
+                    if (text.indexOf("#EXTM3U") === -1 && text.indexOf("#EXTINF") === -1) {
+                        return { alive: false, quality: null };
+                    }
+                    var maxW = 0;
+                    var maxH = 0;
+                    var resRegex = /RESOLUTION=(\d+)x(\d+)/gi;
+                    var match;
+                    while ((match = resRegex.exec(text)) !== null) {
+                        var w = parseInt(match[1], 10);
+                        var h = parseInt(match[2], 10);
+                        if (w > maxW) maxW = w;
+                        if (h > maxH) maxH = h;
+                    }
+                    var q = fastQ;
+                    if (maxW >= 3840 || maxH >= 2160) q = "4K";
+                    else if (maxW >= 1920 || maxH >= 1080) q = "1080p";
+                    else if (maxW >= 1280 || maxH >= 720) q = "720p";
+                    else if (maxW >= 854 || maxH >= 480) q = "480p";
+                    else if (!q) q = "720p";
+                    return { alive: true, quality: q };
+                });
+            }
+            if (res || n > 0) {
+                if (n > 0) return { alive: false, quality: null };
+                return attempt(n + 1);
+            }
+            if (n > 0) return { alive: true, uncertain: true, quality: fastQ || "720p" };
+            return attempt(n + 1);
+        });
+    }
+
+    return attempt(0).catch(function() {
+        return { alive: true, uncertain: true, quality: fastQ || "720p" };
+    });
+}
+
+function finishVimeos(html) {
+    var grant = extractXvsGrant(html);
+
+    if (grant) {
+        var hdrs = { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/", "X-XVS-Playback": grant.credential };
+        return probeVimeosHealth(grant.url, hdrs).then(function(h) {
+            if (!h.alive) {
+                logDiag("vimeos: master muerto (403/502), stream descartado");
+                return null;
+            }
             return {
-                url: streamUrl,
-                quality: q || "720p",
-                headers: headers
+                url: grant.url,
+                quality: h.quality || "720p",
+                headers: hdrs
             };
         });
+    }
+
+    // Fallback: m3u8 sin grant (player antiguo, si el gate se retira).
+    var streamUrl = extractM3u8FromHtml(html);
+    if (!streamUrl) return null;
+    var hdrs2 = { "User-Agent": USER_AGENT, "Referer": "https://vimeos.net/" };
+    return probeM3u8Quality(streamUrl, hdrs2).then(function(q) {
+        return {
+            url: streamUrl,
+            quality: q || "720p",
+            headers: hdrs2
+        };
+    });
+}
+
+function resolveVimeos(url) {
+    if (!url) return Promise.resolve(null);
+
+    var hostMatch = url.match(/^https?:\/\/([^\/"']+)/i);
+    var origin = hostMatch ? "https://" + hostMatch[1] : "https://vimeos.net";
+
+    // CASO A: gate pg_challenge (activo desde 2026-12). El GET devuelve un
+    // formulario oculto pre-firmado; se reenvia tal cual por POST.
+    return fetchWithTimeout(url, {
+        headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/", "Accept": "text/html,*/*" },
+        redirect: "follow"
+    }, 2800)
+    .then(function(res) { return (res && res.ok) ? textWithTimeout(res, 2800) : null; })
+    .then(function(html1) {
+        if (!html1) return null;
+
+        if (html1.indexOf("pg_challenge") !== -1) {
+            var fields = extractChallengeFields(html1);
+            if (fields.length === 0) {
+                logDiag("vimeos: formulario pg sin campos");
+                return null;
+            }
+            return fetchWithTimeout(url, {
+                method: "POST",
+                headers: {
+                    "User-Agent": USER_AGENT,
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Origin": origin,
+                    "Referer": url,
+                    "Accept": "text/html,*/*"
+                },
+                body: encodeFormBody(fields)
+            }, 2800)
+            .then(function(res2) { return res2 ? textWithTimeout(res2, 2800) : null; })
+            .then(function(html2) {
+                if (!html2) {
+                    logDiag("vimeos: POST del gate sin respuesta");
+                    return null;
+                }
+                return finishVimeos(html2);
+            });
+        }
+
+        // CASO B: player directo sin gate (si el gate se retira algun dia).
+        return finishVimeos(html1);
     })
     .catch(function() { return null; });
 }
@@ -738,6 +904,71 @@ function getPlayerEmbeds(postId) {
         .catch(function() { return []; });
 }
 
+// --- v2.4: torrents P2P desde /api/rest/downloads (magnets "utorrent") ---
+// Los hosts mega.nz / 1fichier / mediafire / megaup / transfer.it no son
+// reproducibles en Nuvio y se omiten, igual que en cinecalidad v3.0.
+
+function torrentQuality(entry) {
+    var q = String((entry && entry.quality) || "").toLowerCase();
+    var res = String((entry && entry.resolution) || "");
+    var hay = q + " " + res;
+    if (hay.indexOf("4k") !== -1 || hay.indexOf("3840") !== -1 || hay.indexOf("2160") !== -1) return "4K";
+    if (hay.indexOf("1080") !== -1) return "1080p";
+    if (hay.indexOf("720") !== -1 || hay.indexOf("1280") !== -1) return "720p";
+    if (hay.indexOf("480") !== -1 || hay.indexOf("854") !== -1) return "480p";
+    return "HD";
+}
+
+function torrentQualityRank(q) {
+    if (q === "4K") return 0;
+    if (q === "1080p") return 1;
+    if (q === "720p") return 2;
+    return 3;
+}
+
+function getDownloadTorrents(postId, maxTorrents) {
+    if (!postId) return Promise.resolve([]);
+    var endpoint = API_URL + "/downloads?post_id=" + postId;
+    return fetchWithTimeout(endpoint, { headers: DEFAULT_HEADERS, redirect: "follow" }, 2500)
+        .then(function(res) {
+            if (!res || !res.ok) return [];
+            return jsonWithTimeout(res, 2500);
+        })
+        .then(function(json) {
+            var list = (json && json.data && Array.isArray(json.data)) ? json.data : [];
+            var magnets = [];
+            for (var i = 0; i < list.length; i++) {
+                var e = list[i];
+                var u = String((e && e.url) || "");
+                if (u.indexOf("magnet:") !== 0) continue;
+                magnets.push({
+                    url: u,
+                    quality: torrentQuality(e),
+                    size: String((e && e.size) || ""),
+                    lang: String((e && e.language) || (e && e.lang) || "")
+                });
+            }
+            magnets.sort(function(a, b) {
+                return torrentQualityRank(a.quality) - torrentQualityRank(b.quality);
+            });
+            var top = magnets.slice(0, maxTorrents || 3);
+            return top.map(function(t) {
+                var label = t.quality +
+                    (t.lang ? " · " + t.lang : "") +
+                    (t.size ? " · " + t.size : "") +
+                    " · Torrent P2P";
+                return {
+                    name: "Hackstore",
+                    title: label,
+                    quality: t.quality,
+                    url: t.url,
+                    headers: {}
+                };
+            });
+        })
+        .catch(function() { return []; });
+}
+
 // ==========================================
 // 6. FUNCIÓN PRINCIPAL EXPORTADA
 // ==========================================
@@ -840,17 +1071,23 @@ function getStreamsInner(tmdbId, mediaType, season, episode) {
         .then(function(postId) {
             if (!postId) {
                 logDiag("sin postId tras slugs + fallback (" + Math.round(tvElapsed()) + "ms)");
-                return [];
+                return [[], []];
             }
-            return getPlayerEmbeds(postId);
+            logDiag("postId: " + postId + " (" + Math.round(tvElapsed()) + "ms)");
+            // v2.4: streams online (/player) y torrents P2P (/downloads) en paralelo.
+            var torrentsP = (tvRemaining() > 6000)
+                ? getDownloadTorrents(postId, 3)
+                : Promise.resolve([]);
+            return Promise.all([getPlayerEmbeds(postId), torrentsP]);
         })
-        .then(function(embeds) {
+        .then(function(pair) {
+            var embeds = (pair && pair[0]) || [];
+            var torrentStreams = (pair && pair[1]) || [];
             if (!embeds.length) {
-                logDiag("sin embeds en /player");
-                return [];
+                logDiag("sin embeds en /player" + (torrentStreams.length ? ", rescatan " + torrentStreams.length + " torrents" : ""));
+            } else {
+                logDiag("embeds en /player: " + embeds.length + " (" + Math.round(tvElapsed()) + "ms)");
             }
-
-            logDiag("embeds en /player: " + embeds.length + " (" + Math.round(tvElapsed()) + "ms)");
 
             var promises = embeds.map(function(embed) {
                 var url = embed.url || embed.link || "";
@@ -873,12 +1110,27 @@ function getStreamsInner(tmdbId, mediaType, season, episode) {
                     .catch(function() { return null; });
             });
 
-            return Promise.all(promises);
-        })
-        .then(function(results) {
-            var valid = results.filter(function(st) { return st !== null; });
-            logDiag("total " + valid.length + " streams (" + Math.round(tvElapsed()) + "ms)");
-            return valid;
+            return Promise.all(promises).then(function(results) {
+                // v2.4: dedupe final por URL exacta + merge de torrents.
+                var valid = [];
+                var seen = [];
+                for (var vi = 0; vi < results.length; vi++) {
+                    var st = results[vi];
+                    if (st && st.url && seen.indexOf(st.url) === -1) {
+                        seen.push(st.url);
+                        valid.push(st);
+                    }
+                }
+                for (var vt = 0; vt < torrentStreams.length; vt++) {
+                    var ts = torrentStreams[vt];
+                    if (ts && ts.url && seen.indexOf(ts.url) === -1) {
+                        seen.push(ts.url);
+                        valid.push(ts);
+                    }
+                }
+                logDiag("total " + valid.length + " streams (" + Math.round(tvElapsed()) + "ms)");
+                return valid;
+            });
         })
         .catch(function(eStage) {
             logDiag("fallo de etapa: " + (eStage && eStage.message ? eStage.message : eStage));
