@@ -1,6 +1,6 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.19.0",
+  "version": "2.19.1",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -101,8 +101,8 @@
     {
       "id": "pelispedia",
       "name": "PelisPedia",
-      "description": "Películas, Series y Anime en Español Latino desde PelisPedia (VidHide, StreamWish, Voe). v1.1: fix NuvioTV (QuickJS sin setTimeout) + timeout en cuerpo.",
-      "version": "1.1.0",
+      "description": "Películas, Series y Anime en Español Latino desde PelisPedia (VidHide, VidHigh, StreamWish, Voe). v1.2: motor de resolvers v2.4 portado de SoloLatino (vidhigh-embed AES-128, verifyM3u8, cadena StreamWish, rescate Voe por idioma). v1.1: fix NuvioTV.",
+      "version": "1.2.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
@@ -228,4 +228,4 @@
       ]
     }
   ]
-} 
+}
