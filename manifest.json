@@ -1,6 +1,6 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.19.1",
+  "version": "2.21.0",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -54,7 +54,7 @@
       "id": "sololatino",
       "name": "SoloLatino",
       "description": "Peliculas y Series en Espanol Latino desde SoloLatino / Embed69 (VidHide, VidHigh, StreamWish, Voe). v2.4 (causa raiz de 'algunas peliculas no las agarra' confirmada con 13 HAR: vidhide esta migrando archivos a su plataforma nueva VidHigh vidhigh-embed.com, morencius responde 302 y la pagina es una shell sin m3u8 — se invirtio el algoritmo del player oficial: AES-128-CBC con clave/sal extraidas del bundle, verificado byte a byte contra el HAR; el resolver vidhigh pide el tracking cifrado y entrega el master.txt real con tokens frescos; verifyM3u8 ahora valida master.txt como HLS con RESOLUTION real). Hereda v2.3: reintento stage-1 con UA Firefox y referers reales, hanerix primero en StreamWish. Hereda v2.2.x: rescate voe POR IDIOMA, PoW adaptativo, INCIERTO no corta la cadena, orden final por idioma, health-check de m3u8.",
-      "version": "2.4.0",
+      "version": "2.4.1",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
@@ -69,8 +69,8 @@
     {
       "id": "hackstore",
       "name": "HackStore",
-      "description": "Películas y Series en Español Latino desde HackStore2 (Vimeos, GoodStream, StreamWish, VidHide). v2.3: fix NuvioTV (QuickJS sin setTimeout/AbortController) + timeout en cuerpo.",
-      "version": "2.3.0",
+      "description": "Películas y Series en Español Latino desde HackStore2. v2.4: torrents P2P vía /api/rest/downloads (magnets utorrent, WEB-DL 4K/1080p/720p, también episodios) + fix del gate pg_challenge de Vimeos (POST pre-firmado + X-XVS-Playback) + dedupe.",
+      "version": "2.4.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
@@ -102,7 +102,7 @@
       "id": "pelispedia",
       "name": "PelisPedia",
       "description": "Películas, Series y Anime en Español Latino desde PelisPedia (VidHide, VidHigh, StreamWish, Voe). v1.2: motor de resolvers v2.4 portado de SoloLatino (vidhigh-embed AES-128, verifyM3u8, cadena StreamWish, rescate Voe por idioma). v1.1: fix NuvioTV.",
-      "version": "1.2.0",
+      "version": "1.3",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
@@ -118,7 +118,7 @@
       "id": "jkanime",
       "name": "JKAnime",
       "description": "Anime en emisión y finalizados en Sub Español desde JKAnime con AniList Engine (Desu, VidHide, StreamWish, MP4Upload, Streamtape).",
-      "version": "1.4.0",
+      "version": "2.10",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
@@ -228,4 +228,4 @@
       ]
     }
   ]
-}
+} 
