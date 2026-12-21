@@ -1,6 +1,6 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.23.0",
+  "version": "2.24.0",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -53,7 +53,7 @@
     {
       "id": "sololatino",
       "name": "SoloLatino",
-      "description": "Peliculas y Series en Espanol Latino desde SoloLatino. v2.6 NUEVA RUTA PLAYER PRINCIPAL (player.pelisserieshoy.com, el boton Principal del sitio desde el 21-12): decodificado al 100% de los HAR del usuario — token Laravel del boton -> POST /api/player-url con X-SL-Render (sha256(token:minuto:sololatino_render_shield_2026)[:16], extraido de app-BkhQNUBj.js y verificado contra HAR) + X-XSRF-TOKEN -> player con tokens et/etds -> s.php (tk=FNV-1a del rt troceado que el HTML trae) -> Player+ MP4 directo de MediaFire + fuentes por idioma (URL directa o proxy p.php con sig). Corre primero; ante Cloudflare/tokens/red cae en silencio a las rutas legacy intactas. Hereda v2.5: gate ALTCHA voe con PoW adaptativo; v2.4: resolver VidHigh (AES-128 del player oficial); v2.3: reintento UA Firefox; v2.2.x: rescate voe por idioma, health-check de masters.",
+      "description": "Peliculas y Series en Espanol Latino desde SoloLatino. v2.7: diagnostico cerrado en vivo - sololatino.net esta detras del challenge Cloudflare (cf-mitigated: challenge a TODO cliente no-navegador; cf_clearance del navegador no es portable), asi que la ruta Player Principal (player.pelisserieshoy.com, protocolo decodificado al 100% y listo: token Laravel -> /api/player-url con X-SL-Render -> et/etds -> s.php) corre con descubrimiento por slug directo (patron /serie/{slug}-{year}/temporada-N/episodio-M de los HAR) y cache negativa de 15 min al detectar el challenge; si el sitio relaja el WAF, la ruta revive sola. StreamWish: niramirus.com (objetivo real del loader JS desofuscado) anadido como espejo y deteccion de archivo expirado/borrado que corta la cadena al primer aviso (1 peticion en vez de 7). Hereda v2.6: cadena Principal completa + verificacion de calidad; v2.5: gate ALTCHA voe con PoW adaptativo; v2.4: resolver VidHigh (AES-128 del player oficial); v2.3: reintento UA Firefox; v2.2.x: rescate voe por idioma, health-check de masters.",
       "version": "2.6",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
