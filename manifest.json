@@ -1,6 +1,6 @@
 {
   "name": "Nuvio-Spectrum-Latino",
-  "version": "2.21.0",
+  "version": "2.23.0",
   "scrapers": [
     {
       "id": "cinecalidad",
@@ -53,8 +53,8 @@
     {
       "id": "sololatino",
       "name": "SoloLatino",
-      "description": "Peliculas y Series en Espanol Latino desde SoloLatino / Embed69 (VidHide, VidHigh, StreamWish, Voe). v2.4 (causa raiz de 'algunas peliculas no las agarra' confirmada con 13 HAR: vidhide esta migrando archivos a su plataforma nueva VidHigh vidhigh-embed.com, morencius responde 302 y la pagina es una shell sin m3u8 — se invirtio el algoritmo del player oficial: AES-128-CBC con clave/sal extraidas del bundle, verificado byte a byte contra el HAR; el resolver vidhigh pide el tracking cifrado y entrega el master.txt real con tokens frescos; verifyM3u8 ahora valida master.txt como HLS con RESOLUTION real). Hereda v2.3: reintento stage-1 con UA Firefox y referers reales, hanerix primero en StreamWish. Hereda v2.2.x: rescate voe POR IDIOMA, PoW adaptativo, INCIERTO no corta la cadena, orden final por idioma, health-check de m3u8.",
-      "version": "2.4.1",
+      "description": "Peliculas y Series en Espanol Latino desde SoloLatino. v2.6 NUEVA RUTA PLAYER PRINCIPAL (player.pelisserieshoy.com, el boton Principal del sitio desde el 21-12): decodificado al 100% de los HAR del usuario — token Laravel del boton -> POST /api/player-url con X-SL-Render (sha256(token:minuto:sololatino_render_shield_2026)[:16], extraido de app-BkhQNUBj.js y verificado contra HAR) + X-XSRF-TOKEN -> player con tokens et/etds -> s.php (tk=FNV-1a del rt troceado que el HTML trae) -> Player+ MP4 directo de MediaFire + fuentes por idioma (URL directa o proxy p.php con sig). Corre primero; ante Cloudflare/tokens/red cae en silencio a las rutas legacy intactas. Hereda v2.5: gate ALTCHA voe con PoW adaptativo; v2.4: resolver VidHigh (AES-128 del player oficial); v2.3: reintento UA Firefox; v2.2.x: rescate voe por idioma, health-check de masters.",
+      "version": "2.6",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
@@ -228,4 +228,4 @@
       ]
     }
   ]
-} 
+}
