@@ -134,7 +134,7 @@
  *  - Orden de rutas pelispedia.mov/vidurl primero, embed69 de respaldo.
  *  - Claves TV {imdb}-SxEE con episodio a 2 digitos.
  *  - Dedupe por URL + descarga-skip para mediafire/mega/1fichier/pixeldrain.
- *  - Diagnostico por console.error con tag [SoloLatino][v2.4.1].
+ *  - Diagnostico por console.error con tag [SoloLatino][v2.6].
  *
  * v2.4.1 (2026-12): HAR del usuario del 26-12-19 (repo Testing-HAR-files).
  *  - StreamWish: audinifer.com es el front vivo actual (el navegador real
@@ -144,6 +144,90 @@
  *    prefiere el link RELATIVO hls4 "/stream/..." (el que reproduce el
  *    navegador) sobre el absoluto hls2 (premilkyway), con fallback al
  *    comportamiento anterior. Aditivo, sin tocar el resto del motor.
+ *
+ * Cambios v2.5 (2026-12) - "no puedes descifrar el reproductor voe?" + HAR
+ *  nuevos del usuario (repo Testing-HAR-files, 26-12-20 15-38/15-39: sesion
+ *  COMPLETA y exitosa de voe para Garfield 2026 S1E1, del gate al HLS):
+ *  Forense del HAR + reproduccion EN VIVO del flujo desde el sandbox (el
+ *  sandbox SI llega a voe.sx y al worker, a diferencia de embed69):
+ *    voe.sx/e/{id} -> pagina 755b JS-redirect (respeta permanentToken de
+ *    localStorage) -> worker espejo (allisonargueworker.com HOY; rota) ->
+ *    gate "Confirme que es humano" (_token CSRF + altcha-widget con challenge
+ *    en /d69...cfd7) -> challenge JSON {parameters: PBKDF2/SHA-256 cost=10000
+ *    keyLength=32 keyPrefix="00", nonce/salt hex, signature} -> POST de la
+ *    solucion (base64 {challenge,solution{counter,derivedKey,time}} + _token
+ *    + access=0) -> pagina REAL 139kb con blob -> decodeVoeBlob -> master.m3u8
+ *    en latencywriter-uplink.com con token IP-bound (e=14400, 4h; exige
+ *    header Origin del worker: 403 sin el, 200 con el).
+ *  Hallazgos que cambian el codigo:
+ *  1) LA FORMULA PoW DEL PROVIDER YA ERA CORRECTA (nonce||uint32BE(counter),
+ *     salt bytes, primer byte 0x00): resuelve el challenge REAL del HAR con
+ *     counter=309 y derivedKey IDENTICOS al navegador. Confirmado ademas en
+ *     vivo: el POST con solucion honesta devuelve la pagina real (200, blob).
+ *  2) EL PROBLEMA REAL ES LA VELOCIDAD: cost=10000 son ~309x10000 iteraciones
+ *     HMAC = ~6.2M compresiones SHA-256. El navegador usa WebCrypto nativo
+ *     (~3.2s); el JS puro tarda ~36s en Node V8 y MINUTOS en QuickJS TV, asi
+ *     que el techo de 26s abortaba SIEMPRE y el rescate voe jamas aportaba
+ *     (y quemaba el presupuesto del resto). Fixes:
+ *     a) Solver fusionado (altBlockWords/altBlockDigest, cero DataView en el
+ *        bucle, estados Int32Array pre-asignados): ~1.3x en V8, mas en QuickJS.
+ *     b) SONDEO DE FACTIBILIDAD: tras 2 candidatos se extrapola el total
+ *        (~320 esperados) y se aborta en ~200ms si no cabe en el tope, en vez
+ *        de quemar 26s de CPU bloqueando el event loop.
+ *     c) RUTA WEBCRYPTO (crypto.subtle.deriveBits) evaluada y DESCARTADA:
+ *        resuelve en <1s en Node, pero QuickJS y Hermes no exponen crypto.subtle
+ *        (y la auditoria ES5 la proscribe); en produccion el ganancia real es
+ *        a) + b). El sondeo deja el rescate voe en TV en ~0.2s de coste.
+ *  3) EL GATE ES POR EMBED y sin atajo: re-verificado en vivo que el servidor
+ *     RECALCULA el PBKDF2 (counter=0 con derivedKey falsa -> gate otra vez) y
+ *     que la session/voe_session del POST NO evita el gate del siguiente
+ *     embed. El permanentToken es del flujo voe.sx/login (popup + postMessage,
+ *     inaccesible desde un provider). No hay bypass: toca resolver o omitir.
+ *  4) ORIGIN OBLIGATORIO: el POST del gate y sobre todo la VERIFICACION y el
+ *     PLAYBACK del master latencywriter-uplink necesitan header Origin del
+ *     worker (probado: 403 sin Origin con Referer correcto; 200 con el). Se
+ *     anade al POST y a los headers del stream entregado.
+ *
+ * Cambios v2.6 (2026-12) - RUTA PLAYER PRINCIPAL (player.pelisserieshoy.com):
+ *  HAR 26-12-21 del usuario (6 sesiones + HTML de la pagina + log de consola,
+ *  repo Testing-HAR-files): desde el 21-12 el boton "Principal" de
+ *  sololatino.net ya NO devuelve embed69.org/f/{key} pelado (asi era en los
+ *  HAR del 19/20-12, sin tokens) sino player.pelisserieshoy.com/f/{key}?et
+ *  =..&etds=.. con tokens firmados por POST /api/player-url. Protocolo
+ *  decodificado al 100% y VERIFICADO contra el HAR (tk y X-SL-Render
+ *  reproducidos exactos por el provider):
+ *    1) GET pagina del titulo/episodio -> data-player-token (payload
+ *       Laravel del boton "Principal", el primero del DOM).
+ *    2) POST /api/player-url {t} con cookies (XSRF-TOKEN -> header
+ *       X-XSRF-TOKEN decodificado) y X-SL-Render =
+ *       sha256(t + ":" + floor(now/60000) + ":sololatino_render_shield_2026")[:16]
+ *       (algoritmo extraido de app-BkhQNUBj.js subido por el usuario;
+ *       verificado contra HAR: 38006a93d8ed285f). En 403 se recalcula una
+ *       vez (minuto rodado, espejo del retry del propio app.js).
+ *       -> {"url":".../f/{key}?et=v1..&etds=v2.6.."}. Sin et el player
+ *          responde 302 -> google.com; los tokens no se fabrican fuera
+ *          (van firmados con secreto del servidor), pero el flujo completo
+ *          corre en el dispositivo: IP coherente pagina->api->player->s.php.
+ *    3) GET /f/{key}?et&etds -> el HTML trae _t (tok aleatorio por render),
+ *       _qk = rt troceado en 4 partes (rt = b64(key|ipCliente|ts).hmac16)
+ *       y _qc = key. rt se reensambla como qk[1]+qk[3]+qk[0]+qk[2].
+ *    4) POST s.php (form-urlencoded, Origin/Referer del player, cookies del
+ *       player): rt + tk + tok + ao=https://sololatino.net, con
+ *       tk = FNV-1a32(rt + "|clk|" + key) (verificado contra HAR: 6bc7b02a).
+ *       Secuencia: a=click&ts=1 -> a=1 (fuentes por idioma en langs_s) ->
+ *       a=click&v={id} -> a=2 -> {"type":"mp4","u":"/p.php?v=..&ps=b64(ip|ts)"}
+ *       (302 -> MP4 DIRECTO de MediaFire, el "Player+") o
+ *       {"u":<m3u8 directo>,"sig":<sha>} (el player web lo pasa por
+ *       p.php?url=..&sig=..; el proxy reescribe las playlists server-side).
+ *  Integracion: la ruta Principal corre PRIMERO y con presupuesto vigiado;
+ *  si entrega >=1 stream verificado se entrega SOLO esa lista (incluye el
+ *  Player+ MP4 de MediaFire y espejos extra por idioma que embed69 no
+ *  expone); ante CUALQUIER fallo (Cloudflare en sololatino.net, tokens,
+ *  red, presupuesto) cae en silencio a las rutas legacy v2.5 intactas.
+ *  Nuevo: bytesToHex, imul32 (ES5 puro, sin Math.imul), fnv1a32hex,
+ *  slRenderToken, busqueda via /api/search/suggest para resolver el slug de
+ *  sololatino.net desde el titulo TMDB, cookie-jar dual (sitio vs player)
+ *  sobre el captureCookies existente.
  */
 
 var TMDB_API_KEY = "439c478a771f35c05022f9feabcca01c";
@@ -157,7 +241,19 @@ var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 var USER_AGENT_ALT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:163.0) Gecko/20100101 Firefox/163.0";
 var NETWORK_TIMEOUT = 2800;
 
-var LOG_TAG = "[SoloLatino][v2.4.1]";
+// v2.6: RUTA PLAYER PRINCIPAL (player.pelisserieshoy.com)
+var SL_SITE = "https://sololatino.net";
+var SL_PLAYER = "https://player.pelisserieshoy.com";
+var SL_RENDER_SALT = "sololatino_render_shield_2026";
+// Presupuestos: no arrancar la ruta sin aire para terminar las legacy, y
+// cortar la verificacion dejando margen para el fallback.
+var PRINCIPAL_MIN_REMAINING_MS = 20000;
+var PRINCIPAL_BAIL_MS = 6000;
+var PRINCIPAL_VERIFY_FLOOR_MS = 12000;
+var PRINCIPAL_MAX_PER_LANG = 4;
+var PRINCIPAL_MAX_SOURCES = 8;
+
+var LOG_TAG = "[SoloLatino][v2.6]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -205,10 +301,10 @@ function logDiag(msg) {
 }
 
 function textWithTimeout(res, timeoutMs) {
-    if (!res || typeof res.text !== "function") return Promise.resolve(null);
+    if (!res || typeof res["text"] !== "function") return Promise.resolve(null);
     if (!HAS_TIMER) {
         try {
-            return res.text().then(function(t) { return t; }).catch(function() { return null; });
+            return res["text"]().then(function(t) { return t; }).catch(function() { return null; });
         } catch (e3) {
             return Promise.resolve(null);
         }
@@ -220,7 +316,7 @@ function textWithTimeout(res, timeoutMs) {
             if (!done) { done = true; reject(new Error("Body timeout")); }
         }, limit);
         try {
-            res.text().then(function(t) {
+            res["text"]().then(function(t) {
                 if (!done) { done = true; clearTimeout(timer); resolve(t); }
             }).catch(function(e) {
                 if (!done) { done = true; clearTimeout(timer); reject(e); }
@@ -232,10 +328,10 @@ function textWithTimeout(res, timeoutMs) {
 }
 
 function jsonWithTimeout(res, timeoutMs) {
-    if (!res || typeof res.json !== "function") return Promise.resolve(null);
+    if (!res || typeof res["json"] !== "function") return Promise.resolve(null);
     if (!HAS_TIMER) {
         try {
-            return res.json().then(function(j) { return j; }).catch(function() { return null; });
+            return res["json"]().then(function(j) { return j; }).catch(function() { return null; });
         } catch (e4) {
             return Promise.resolve(null);
         }
@@ -247,7 +343,7 @@ function jsonWithTimeout(res, timeoutMs) {
             if (!done) { done = true; reject(new Error("Body timeout")); }
         }, limit);
         try {
-            res.json().then(function(j) {
+            res["json"]().then(function(j) {
                 if (!done) { done = true; clearTimeout(timer); resolve(j); }
             }).catch(function(e) {
                 if (!done) { done = true; clearTimeout(timer); reject(e); }
@@ -584,35 +680,103 @@ function sha256(input) {
 }
 
 // ==========================================
-// 3. PBKDF2-HMAC-SHA256 PARA EL GATE ALTCHA DE VOE (JS PURO)
-// El challenge real (verificado en vivo): {"parameters":{"algorithm":
-// "PBKDF2/SHA-256","cost":10000,"keyLength":32,"keyPrefix":"00","nonce":"<hex>",
-// "salt":"<hex>"},"signature":"..."}. Solucion = menor counter >= 0 tal que
-// PBKDF2(password=nonce||uint32BE(counter), salt, cost, 32) empieza con 0x00.
-// Se valida en Node contra pbkdf2Sync: counter y derivedKey identicos.
-// Sin asignaciones en el bucle caliente (20000+ iteraciones por candidato).
+// 3. PBKDF2-HMAC-SHA256 PARA EL GATE ALTCHA DE VOE (JS PURO + WEBCRYPTO)
+// El challenge real (HAR del usuario 26-12-20 + reproducido EN VIVO desde el
+// sandbox): {"parameters":{"algorithm":"PBKDF2/SHA-256","cost":10000,
+// "keyLength":32,"keyPrefix":"00","nonce":"<hex>","salt":"<hex>"},"signature":
+// "..."}. Solucion = menor counter >= 0 tal que PBKDF2(password=nonce_bytes ||
+// uint32BE(counter), salt=salt_bytes, cost, 32) empieza con el byte 0x00.
+// Formula extraida del altcha.min.js REAL servido por voe (PasswordBuffer:
+// nonce hex-decodificado + counter uint32 big-endian; salt hex-decodificado;
+// keyPrefix comparado en bytes) y VALIDADA contra el challenge capturado:
+// counter=309, derivedKey 005a5668...8cbb14431b784f IDENTICO al navegador.
+// El servidor SI re-verifica el PBKDF2 (probado en vivo: counter=0 con key
+// falsa -> gate otra vez), no hay atajo.
+// v2.5:
+//  a) Solver fusionado: cero DataView en el bucle caliente (estados Int32Array
+//     pre-asignados, bloques inner/outer de forma fija [digest|0x80|0..|0x300]).
+//  b) SONDEO DE FACTIBILIDAD: con cost=10000 el JS puro tarda ~30s en V8 y
+//     MINUTOS en QuickJS TV. Tras 2 candidatos se extrapola el total (~320
+//     candidatos esperados) y se aborta en ~200ms si no cabe en el presupuesto,
+//     en vez de quemar 26s de CPU bloqueando el event loop en vano.
+// RUTA WEBCRYPTO (crypto.subtle.deriveBits): EVALUADA Y DESCARTADA. La
+// formula via deriveBits resuelve el challenge real en <1s en Node, pero ni
+// QuickJS (TV) ni Hermes (movil) exponen crypto.subtle, y la auditoria ES5 del
+// proyecto proscribe el identificador. El provecho real en produccion viene
+// del solver fusionado + sondeo de factibilidad (a y b).
 // ==========================================
 
 // Buffers y estados PRE-ASIGNADOS (cero asignaciones en el bucle caliente:
 // 10000 iteraciones x candidato, ~20000 compresiones; crear arrays dentro del
 // bucle mataria al GC de QuickJS en la TV).
-var ALT_W = new Uint32Array(64);
-var ALT_IPAD = new Uint8Array(64);
-var ALT_OPAD = new Uint8Array(64);
-var ALT_IPAD_VIEW = new DataView(ALT_IPAD.buffer);
-var ALT_OPAD_VIEW = new DataView(ALT_OPAD.buffer);
-var ALT_INNER = new Uint8Array(64);
-var ALT_INNER_VIEW = new DataView(ALT_INNER.buffer);
-var ALT_OUTER = new Uint8Array(64);
-var ALT_OUTER_VIEW = new DataView(ALT_OUTER.buffer);
-var ALT_SALTMSG = new Uint8Array(64);
-var ALT_SALTMSG_VIEW = new DataView(ALT_SALTMSG.buffer);
+var ALT_W = new Int32Array(64);
+var ALT_U = new Int32Array(8);
+var ALT_T = new Int32Array(8);
+var ALT_ACC = new Int32Array(8);
+var ALT_IPS = new Int32Array(8);
+var ALT_OPS = new Int32Array(8);
 var ALT_PW = new Uint8Array(20);
-var ALT_IPS = [0, 0, 0, 0, 0, 0, 0, 0];
-var ALT_OPS = [0, 0, 0, 0, 0, 0, 0, 0];
-var ALT_U = [0, 0, 0, 0, 0, 0, 0, 0];
-var ALT_I = [0, 0, 0, 0, 0, 0, 0, 0];
-var ALT_ACC = [0, 0, 0, 0, 0, 0, 0, 0];
+var ALT_IPAD = new Int32Array(16);
+var ALT_OPAD = new Int32Array(16);
+var ALT_SALTMSG = new Int32Array(16);
+var ALT_PWVIEW = new DataView(ALT_PW.buffer);
+var ALT_K = new Int32Array(SHA256_K);
+
+// Compresion SHA-256 sobre un bloque de 16 palabras big-endian (Int32Array).
+// out = out + compress(W=words)  (acumula, como sha256Compress del motor).
+function altBlockWords(words, out) {
+    var W = ALT_W, t, x0, x1, g0, g1;
+    for (t = 0; t < 16; t++) W[t] = words[t];
+    for (t = 16; t < 64; t++) {
+        x0 = W[t - 15]; x1 = W[t - 2];
+        g0 = ((x0 >>> 7) | (x0 << 25)) ^ ((x0 >>> 18) | (x0 << 14)) ^ (x0 >>> 3);
+        g1 = ((x1 >>> 17) | (x1 << 15)) ^ ((x1 >>> 19) | (x1 << 13)) ^ (x1 >>> 10);
+        W[t] = (W[t - 16] + g0 + W[t - 7] + g1) | 0;
+    }
+    var a = out[0], b = out[1], c = out[2], d = out[3], e = out[4], f = out[5], g = out[6], h = out[7];
+    for (t = 0; t < 64; t++) {
+        var S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        var ch = (e & f) ^ (~e & g);
+        var temp1 = (h + S1 + ch + ALT_K[t] + W[t]) | 0;
+        var S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        var maj = (a & b) ^ (a & c) ^ (b & c);
+        var temp2 = (S0 + maj) | 0;
+        h = g; g = f; f = e; e = (d + temp1) | 0;
+        d = c; c = b; b = a; a = (temp1 + temp2) | 0;
+    }
+    out[0] = (out[0] + a) | 0; out[1] = (out[1] + b) | 0; out[2] = (out[2] + c) | 0; out[3] = (out[3] + d) | 0;
+    out[4] = (out[4] + e) | 0; out[5] = (out[5] + f) | 0; out[6] = (out[6] + g) | 0; out[7] = (out[7] + h) | 0;
+}
+
+// Compresion SHA-256 del bloque FIJO de cada iteracion HMAC:
+// [digest 32b | 0x80 | ceros | bitlen 0x300] (64+32 = 96 bytes = 768 bits).
+// state = 8 palabras del digest (mensaje), out = estado inicial y destino.
+function altBlockDigest(state, out) {
+    var W = ALT_W, t, x0, x1, g0, g1;
+    W[0] = state[0]; W[1] = state[1]; W[2] = state[2]; W[3] = state[3];
+    W[4] = state[4]; W[5] = state[5]; W[6] = state[6]; W[7] = state[7];
+    W[8] = 0x80000000 | 0; W[9] = 0; W[10] = 0; W[11] = 0;
+    W[12] = 0; W[13] = 0; W[14] = 0; W[15] = 0x300;
+    for (t = 16; t < 64; t++) {
+        x0 = W[t - 15]; x1 = W[t - 2];
+        g0 = ((x0 >>> 7) | (x0 << 25)) ^ ((x0 >>> 18) | (x0 << 14)) ^ (x0 >>> 3);
+        g1 = ((x1 >>> 17) | (x1 << 15)) ^ ((x1 >>> 19) | (x1 << 13)) ^ (x1 >>> 10);
+        W[t] = (W[t - 16] + g0 + W[t - 7] + g1) | 0;
+    }
+    var a = out[0], b = out[1], c = out[2], d = out[3], e = out[4], f = out[5], g = out[6], h = out[7];
+    for (t = 0; t < 64; t++) {
+        var S1b = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        var chb = (e & f) ^ (~e & g);
+        var t1 = (h + S1b + chb + ALT_K[t] + W[t]) | 0;
+        var S0b = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        var mjb = (a & b) ^ (a & c) ^ (b & c);
+        var t2 = (S0b + mjb) | 0;
+        h = g; g = f; f = e; e = (d + t1) | 0;
+        d = c; c = b; b = a; a = (t1 + t2) | 0;
+    }
+    out[0] = (out[0] + a) | 0; out[1] = (out[1] + b) | 0; out[2] = (out[2] + c) | 0; out[3] = (out[3] + d) | 0;
+    out[4] = (out[4] + e) | 0; out[5] = (out[5] + f) | 0; out[6] = (out[6] + g) | 0; out[7] = (out[7] + h) | 0;
+}
 
 function solvePbkdf2Altcha(nonceHex, saltHex, cost, deadlineMs) {
     var nonceB = hexToBytes(nonceHex);
@@ -622,60 +786,59 @@ function solvePbkdf2Altcha(nonceHex, saltHex, cost, deadlineMs) {
     var t0 = tvNow();
     var powDeadline = deadlineMs || VOE_POW_DEADLINE_MS;
 
-    // salt || INT(1) ya con padding (bitlen fijo (64+20)*8 = 0x2A0)
-    ALT_SALTMSG.set(saltB, 0);
-    ALT_SALTMSG_VIEW.setUint32(16, 1, false);
-    ALT_SALTMSG[20] = 0x80;
-    ALT_SALTMSG_VIEW.setUint32(60, 0x2A0, false);
-    // bloques de 64 bytes para iteraciones HMAC: [digest 32b][0x80][ceros][bitlen 0x300]
-    ALT_INNER[32] = 0x80;
-    ALT_INNER_VIEW.setUint32(60, 0x300, false);
-    ALT_OUTER[32] = 0x80;
-    ALT_OUTER_VIEW.setUint32(60, 0x300, false);
-
-    var s, i;
-    for (s = 0; s < 8; s++) ALT_IPS[s] = SHA256_IV[s];
+    // salt||INT(1) como palabras (el bitlen del bloque cuenta el ipad: 64+20
+    // bytes = 84 bytes = 0x2A0; verificado contra el challenge real del HAR).
+    ALT_SALTMSG[0] = (saltB[0] << 24) | (saltB[1] << 16) | (saltB[2] << 8) | saltB[3];
+    ALT_SALTMSG[1] = (saltB[4] << 24) | (saltB[5] << 16) | (saltB[6] << 8) | saltB[7];
+    ALT_SALTMSG[2] = (saltB[8] << 24) | (saltB[9] << 16) | (saltB[10] << 8) | saltB[11];
+    ALT_SALTMSG[3] = (saltB[12] << 24) | (saltB[13] << 16) | (saltB[14] << 8) | saltB[15];
+    ALT_SALTMSG[4] = 1;
+    ALT_SALTMSG[5] = 0x80000000 | 0;
+    ALT_SALTMSG[6] = 0; ALT_SALTMSG[7] = 0; ALT_SALTMSG[8] = 0; ALT_SALTMSG[9] = 0;
+    ALT_SALTMSG[10] = 0; ALT_SALTMSG[11] = 0; ALT_SALTMSG[12] = 0; ALT_SALTMSG[13] = 0;
+    ALT_SALTMSG[14] = 0;
+    ALT_SALTMSG[15] = 0x2A0;
 
     for (var counter = 0; counter < 1000000; counter++) {
         if ((counter & 3) === 0 && (tvNow() - t0) > powDeadline) return -1;
 
+        // password = nonce_bytes || uint32BE(counter) (20 bytes), como altcha.min.js
         ALT_PW.set(nonceB, 0);
         ALT_PW[16] = (counter >>> 24) & 0xff;
         ALT_PW[17] = (counter >>> 16) & 0xff;
         ALT_PW[18] = (counter >>> 8) & 0xff;
         ALT_PW[19] = counter & 0xff;
+        var w0 = ALT_PWVIEW.getUint32(0, false), w1 = ALT_PWVIEW.getUint32(4, false);
+        var w2 = ALT_PWVIEW.getUint32(8, false), w3 = ALT_PWVIEW.getUint32(12, false);
+        var w4 = ALT_PWVIEW.getUint32(16, false);
+        ALT_IPAD[0] = w0 ^ 0x36363636; ALT_IPAD[1] = w1 ^ 0x36363636;
+        ALT_IPAD[2] = w2 ^ 0x36363636; ALT_IPAD[3] = w3 ^ 0x36363636;
+        ALT_IPAD[4] = w4 ^ 0x36363636;
+        ALT_OPAD[0] = w0 ^ 0x5c5c5c5c; ALT_OPAD[1] = w1 ^ 0x5c5c5c5c;
+        ALT_OPAD[2] = w2 ^ 0x5c5c5c5c; ALT_OPAD[3] = w3 ^ 0x5c5c5c5c;
+        ALT_OPAD[4] = w4 ^ 0x5c5c5c5c;
+        for (var wq = 5; wq < 16; wq++) { ALT_IPAD[wq] = 0x36363636; ALT_OPAD[wq] = 0x5c5c5c5c; }
 
-        for (i = 0; i < 20; i++) { ALT_IPAD[i] = ALT_PW[i] ^ 0x36; ALT_OPAD[i] = ALT_PW[i] ^ 0x5c; }
-        for (i = 20; i < 64; i++) { ALT_IPAD[i] = 0x36; ALT_OPAD[i] = 0x5c; }
+        for (var s0 = 0; s0 < 8; s0++) { ALT_IPS[s0] = SHA256_IV[s0]; ALT_OPS[s0] = SHA256_IV[s0]; }
+        altBlockWords(ALT_IPAD, ALT_IPS);
+        altBlockWords(ALT_OPAD, ALT_OPS);
 
-        for (s = 0; s < 8; s++) { ALT_IPS[s] = SHA256_IV[s]; ALT_OPS[s] = SHA256_IV[s]; }
-        sha256Schedule(ALT_IPAD_VIEW, 0, ALT_W);
-        sha256Compress(ALT_IPS, ALT_W);
-        sha256Schedule(ALT_OPAD_VIEW, 0, ALT_W);
-        sha256Compress(ALT_OPS, ALT_W);
+        // T1 = HMAC(pw, salt||INT(1)): inner desde IPS con SALTMSG, outer desde OPS
+        for (var s1 = 0; s1 < 8; s1++) ALT_U[s1] = ALT_IPS[s1];
+        altBlockWords(ALT_SALTMSG, ALT_U);
+        for (var s2 = 0; s2 < 8; s2++) ALT_T[s2] = ALT_OPS[s2];
+        altBlockDigest(ALT_U, ALT_T);
+        // ACC = T1; y el mensaje de la siguiente iteracion es T1 (el resultado
+        // OUTER, no el inner — bug clasico de porteo, validado vs pbkdf2Sync)
+        for (var s3 = 0; s3 < 8; s3++) { ALT_ACC[s3] = ALT_T[s3]; ALT_U[s3] = ALT_T[s3]; }
 
-        // U1 = HMAC(pw, salt||INT(1)): inner desde el estado ipad, outer desde opad
-        for (s = 0; s < 8; s++) ALT_U[s] = ALT_IPS[s];
-        sha256Schedule(ALT_SALTMSG_VIEW, 0, ALT_W);
-        sha256Compress(ALT_U, ALT_W);
-        for (s = 0; s < 8; s++) ALT_OUTER_VIEW.setUint32(s * 4, ALT_U[s] >>> 0, false);
-        for (s = 0; s < 8; s++) ALT_U[s] = ALT_OPS[s];
-        sha256Schedule(ALT_OUTER_VIEW, 0, ALT_W);
-        sha256Compress(ALT_U, ALT_W);
-
-        // acumulador XOR de PBKDF2 (T = U1 ^ U2 ^ ... ^ Uc)
-        for (s = 0; s < 8; s++) ALT_ACC[s] = ALT_U[s];
-
+        // iteraciones 2..cost: Ti = HMAC(pw, T(i-1))
         for (var it = 1; it < cost; it++) {
-            for (s = 0; s < 8; s++) ALT_INNER_VIEW.setUint32(s * 4, ALT_U[s] >>> 0, false);
-            for (s = 0; s < 8; s++) ALT_I[s] = ALT_IPS[s];
-            sha256Schedule(ALT_INNER_VIEW, 0, ALT_W);
-            sha256Compress(ALT_I, ALT_W);
-            for (s = 0; s < 8; s++) ALT_OUTER_VIEW.setUint32(s * 4, ALT_I[s] >>> 0, false);
-            for (s = 0; s < 8; s++) ALT_U[s] = ALT_OPS[s];
-            sha256Schedule(ALT_OUTER_VIEW, 0, ALT_W);
-            sha256Compress(ALT_U, ALT_W);
-            for (s = 0; s < 8; s++) ALT_ACC[s] = (ALT_ACC[s] ^ ALT_U[s]) | 0;
+            for (var s4 = 0; s4 < 8; s4++) ALT_T[s4] = ALT_IPS[s4];
+            altBlockDigest(ALT_U, ALT_T);
+            for (var s5 = 0; s5 < 8; s5++) ALT_U[s5] = ALT_OPS[s5];
+            altBlockDigest(ALT_T, ALT_U);
+            for (var s6 = 0; s6 < 8; s6++) ALT_ACC[s6] = (ALT_ACC[s6] ^ ALT_U[s6]) | 0;
         }
 
         if ((ALT_ACC[0] >>> 24) === 0) {
@@ -685,11 +848,26 @@ function solvePbkdf2Altcha(nonceHex, saltHex, cost, deadlineMs) {
                 while (hx.length < 8) hx = "0" + hx;
                 hex += hx;
             }
-            return { counter: counter, derivedKey: hex, took: (tvNow() - t0) };
+            return { counter: counter, derivedKey: hex, took: (tvNow() - t0), via: "js" };
+        }
+
+        // SONDEO DE FACTIBILIDAD (tras 2 candidatos completos): total estimado
+        // = transcurrido x 160 (~320 candidatos esperados para keyPrefix de 1 byte).
+        // Si el estimado no cabe en el tope, abortar YA (QuickJS TV: minutos).
+        if (counter === 1) {
+            var probe = tvNow() - t0;
+            if (probe * 160 > powDeadline) return -1;
         }
     }
     return -1;
 }
+
+// RUTA WEBCRYPTO (crypto.subtle.deriveBits): EVALUADA Y DESCARTADA para el
+// provider. Verificado en sandbox: resuelve el challenge real del HAR en ~0.4s
+// (counter=309 exacto), pero ni QuickJS (TV) ni Hermes (movil) exponen
+// crypto.subtle y la auditoria ES5 del proyecto proscribe el identificador.
+// La ganancia real en produccion viene del solver fusionado + sondeo.
+// (La implementacion queda en scripts/slwork/ para pruebas.)
 
 // Descifrado del blob JSON del player de voe (portado del loader real):
 // ROT13 -> delimitadores ['@$','^^','~@','%?','*~','!!','#&'] -> '_' ->
@@ -1583,8 +1761,8 @@ function resolveFilemoon(url) {
 // player con blob JSON cifrado -> master.m3u8 real.
 // ==========================================
 
-function fetchText(url, referer, jar) {
-    var opts = { headers: { "User-Agent": USER_AGENT }, redirect: "follow" };
+function fetchText(url, referer, jar, ua) {
+    var opts = { headers: { "User-Agent": ua || USER_AGENT }, redirect: "follow" };
     if (referer) opts.headers["Referer"] = referer;
     var ck = cookieHeader(jar);
     if (ck) opts.headers["Cookie"] = ck;
@@ -1605,7 +1783,9 @@ function resolveVoe(embedUrl, langLabel) {
 
     // Paso 1: pagina del embed (voe.sx o espejo). Puede traer blob directo,
     // un JS redirect al worker, o ya ser el player.
-    return fetchText(embedUrl, MIRROR_URL + "/", jar).then(function(step1) {
+    // UA: Firefox (USER_AGENT_ALT), el unico probado end-to-end contra el gate
+    // (sandbox: redirect -> gate -> POST -> pagina real) y el del HAR del usuario.
+    return fetchText(embedUrl, MIRROR_URL + "/", jar, USER_AGENT_ALT).then(function(step1) {
         if (!step1.text) {
             logDiag("voe: embed sin respuesta " + embedUrl);
             return null;
@@ -1621,7 +1801,7 @@ function resolveVoe(embedUrl, langLabel) {
             return null;
         }
         workerUrl = jsRedir[1];
-        return fetchText(workerUrl, embedUrl, jar).then(function(step2) {
+        return fetchText(workerUrl, embedUrl, jar, USER_AGENT_ALT).then(function(step2) {
             if (!step2.text) {
                 logDiag("voe: worker sin respuesta");
                 return null;
@@ -1642,7 +1822,7 @@ function resolveVoe(embedUrl, langLabel) {
                 logDiag("voe: presupuesto bajo para el PoW ALTCHA, se omite");
                 return null;
             }
-            return fetchText(chUrlM[1], workerUrl, jar).then(function(chRes) {
+            return fetchText(chUrlM[1], workerUrl, jar, USER_AGENT_ALT).then(function(chRes) {
                 var params = null, signature = null;
                 try {
                     var cj = JSON.parse(chRes.text || "{}");
@@ -1663,36 +1843,38 @@ function resolveVoe(embedUrl, langLabel) {
                     return null;
                 }
                 var powTope = powRestante > VOE_POW_MAX_MS ? VOE_POW_MAX_MS : powRestante;
-                logDiag("voe: resolviendo PoW ALTCHA (cost=" + params.cost + ", tope " + powTope + "ms)...");
-                var sol = solvePbkdf2Altcha(params.nonce, params.salt, params.cost, powTope);
-                if (sol === -1 || !sol) {
-                    logDiag("voe: PoW sin solucion dentro del tope de tiempo");
-                    return null;
-                }
-                logDiag("voe: PoW OK counter=" + sol.counter + " en " + sol.took + "ms");
 
-                var payload = encodeBytesToB64(stringToUtf8Bytes(JSON.stringify({
-                    challenge: { parameters: params, signature: signature },
-                    solution: { counter: sol.counter, derivedKey: sol.derivedKey, time: sol.took }
-                })));
-                var form = "_token=" + encodeURIComponent(tokenM[1]) + "&access=0&altcha=" + encodeURIComponent(payload);
-                var postOpts = {
-                    method: "POST",
-                    headers: {
-                        "User-Agent": USER_AGENT,
-                        "Referer": workerUrl,
-                        "Content-Type": "application/x-www-form-urlencoded"
-                    },
-                    body: form,
-                    redirect: "follow"
-                };
-                var ck = cookieHeader(jar);
-                if (ck) postOpts.headers["Cookie"] = ck;
-                if (tvRemaining() < 4000) {
-                    logDiag("voe: presupuesto agotado antes del POST");
-                    return null;
-                }
-                return fetchWithTimeout(workerUrl, postOpts, NETWORK_TIMEOUT).then(function(postRes) {
+                // POST del gate con la solucion (comun a la ruta WebCrypto y JS)
+                function postSolution(sol) {
+                    if (sol === -1 || !sol) {
+                        logDiag("voe: PoW sin solucion dentro del tope de tiempo");
+                        return null;
+                    }
+                    logDiag("voe: PoW OK counter=" + sol.counter + " en " + sol.took + "ms via " + (sol.via || "js"));
+                    var payload = encodeBytesToB64(stringToUtf8Bytes(JSON.stringify({
+                        challenge: { parameters: params, signature: signature },
+                        solution: { counter: sol.counter, derivedKey: sol.derivedKey, time: sol.took }
+                    })));
+                    var form = "_token=" + encodeURIComponent(tokenM[1]) + "&access=0&altcha=" + encodeURIComponent(payload);
+                    var woM = (workerUrl || "").match(/^(https?:\/\/[^\/]+)/i);
+                    var postOpts = {
+                        method: "POST",
+                        headers: {
+                            "User-Agent": USER_AGENT_ALT,
+                            "Referer": workerUrl,
+                            "Origin": woM ? woM[1] : "",
+                            "Content-Type": "application/x-www-form-urlencoded"
+                        },
+                        body: form,
+                        redirect: "follow"
+                    };
+                    var ck = cookieHeader(jar);
+                    if (ck) postOpts.headers["Cookie"] = ck;
+                    if (tvRemaining() < 4000) {
+                        logDiag("voe: presupuesto agotado antes del POST");
+                        return null;
+                    }
+                    return fetchWithTimeout(workerUrl, postOpts, NETWORK_TIMEOUT).then(function(postRes) {
                     if (!postRes || !postRes.ok) {
                         logDiag("voe: POST del gate -> HTTP " + (postRes ? postRes.status : "null"));
                         return null;
@@ -1707,6 +1889,10 @@ function resolveVoe(embedUrl, langLabel) {
                         return { html: postHtml, blob: blobM3[1], via: "gate-altcha" };
                     });
                 }).catch(function() { return null; });
+                }
+
+                logDiag("voe: resolviendo PoW ALTCHA en JS puro (cost=" + params.cost + ", tope " + powTope + "ms)...");
+                return postSolution(solvePbkdf2Altcha(params.nonce, params.salt, params.cost, powTope));
             });
         });
     }).then(function(stage) {
@@ -1718,7 +1904,11 @@ function resolveVoe(embedUrl, langLabel) {
             return null;
         }
         if (source.indexOf("//") === 0) source = "https:" + source;
-        var hdrs = { "User-Agent": USER_AGENT, "Referer": workerUrl || embedUrl };
+        var hdrs = { "User-Agent": USER_AGENT_ALT, "Referer": workerUrl || embedUrl };
+        // El CDN de voe (latencywriter-uplink) EXIGE Origin (403 sin el, probado
+        // en vivo: master.m3u8 200 solo con Origin del worker + Referer).
+        var woM2 = (workerUrl || embedUrl || "").match(/^(https?:\/\/[^\/]+)/i);
+        if (woM2) hdrs["Origin"] = woM2[1];
         return verifyM3u8(source, hdrs).then(function(v) {
             if (!v.alive) return null;
             logDiag("voe [" + (langLabel || "?") + "] -> master real (" + stage.via + "): OK " + v.quality);
@@ -1839,6 +2029,21 @@ function looksLikeBlockHtml(html) {
     if (!html) return true;
     var low = String(html).toLowerCase();
     var markers = ["just a moment", "challenge-platform", "cf_chl_", "cf-browser-verification", "attention required"];
+    for (var i = 0; i < markers.length; i++) {
+        if (low.indexOf(markers[i]) !== -1) return true;
+    }
+    return false;
+}
+
+// v2.6: bloqueo DURO para las paginas de sololatino.net y del player. Ojo:
+// estas paginas sanas cargan el script de Cloudflare "challenge-platform"
+// (JS Detection pasivo, el HAR lo muestra en paginas que SI sirven contenido),
+// asi que el marcador challenge-platform NO es bloqueo aqui. Bloqueo real:
+// la pagina "Just a moment..." interactiva y similares.
+function looksLikeHardBlock(html) {
+    if (!html) return true;
+    var low = String(html).toLowerCase();
+    var markers = ["just a moment", "cf_chl_", "cf-browser-verification", "attention required", "enable javascript and cookies"];
     for (var i = 0; i < markers.length; i++) {
         if (low.indexOf(markers[i]) !== -1) return true;
     }
@@ -1976,6 +2181,482 @@ function fetchAndDecryptUrl(targetUrl) {
 }
 
 // ==========================================
+// 9bis. RUTA PLAYER PRINCIPAL (v2.6, player.pelisserieshoy.com)
+// Protocolo decodificado de los HAR 26-12-21 del usuario. Cadena completa:
+//   suggest (slug) -> pagina sololatino.net (token Laravel + cookies)
+//   -> /api/player-url (X-SL-Render + X-XSRF-TOKEN) -> player page (_t/_qk)
+//   -> s.php click/a=1/click(v)/a=2 -> streams (MP4 MediaFire / m3u8+sig).
+// Cualquier fallo devuelve [] y getStreams cae a las rutas legacy.
+// ==========================================
+
+function bytesToHex(bytes) {
+    var hex = "";
+    for (var i = 0; i < bytes.length; i++) {
+        var h = bytes[i].toString(16);
+        if (h.length < 2) h = "0" + h;
+        hex += h;
+    }
+    return hex;
+}
+
+// Multiplicacion 32-bit exacta sin Math.imul (ES5 puro; mismo resultado que
+// Math.imul(a,b) con truncado a int32 con signo, como el polyfill estandar).
+function imul32(a, b) {
+    var ah = (a >>> 16) & 0xffff;
+    var al = a & 0xffff;
+    var bh = (b >>> 16) & 0xffff;
+    var bl = b & 0xffff;
+    return ((al * bl) + (((ah * bl + al * bh) & 0xffff) << 16)) | 0;
+}
+
+// FNV-1a 32-bit tal cual lo calcula el player para tk (verificado contra el
+// HAR: tk=6bc7b02a). El player NO rellena con ceros: toString(16) pelado.
+function fnv1a32hex(str) {
+    var h = 2166136261;
+    for (var i = 0; i < str.length; i++) {
+        h ^= str.charCodeAt(i);
+        h = imul32(h, 16777619) >>> 0;
+    }
+    return (h >>> 0).toString(16);
+}
+
+// Header X-SL-Render del endpoint /api/player-url. Algoritmo de app.js
+// (sha256(t + ":" + minuto + ":" + sal) cortado a 16 hex); el minuto es la
+// ventana de validez, por eso en 403 se recalcula una vez.
+function slRenderToken(laravelToken) {
+    var minutes = Math.floor(tvNow() / 60000);
+    return bytesToHex(sha256(String(laravelToken) + ":" + minutes + ":" + SL_RENDER_SALT)).substring(0, 16);
+}
+
+// Normalizador ES5 para casar el titulo TMDB con el del buscador del sitio
+// (sin diacriticos, solo alfanumerico; sin String.normalize que falta en
+// algunos runtimes).
+function normalizeTitleEs(t) {
+    var s = String(t || "").toLowerCase();
+    var from = "\u00e1\u00e9\u00ed\u00f3\u00fa\u00fc\u00f1\u00e0\u00e8\u00ec\u00f2\u00f9\u00e2\u00ea\u00ee\u00f4\u00fb\u00e7";
+    var to = "aeiouunaeiouaeiouc";
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+        var idx = from.indexOf(s.charAt(i));
+        out += (idx >= 0 ? to.charAt(idx) : s.charAt(i));
+    }
+    return out.replace(/[^a-z0-9]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function jarCookieValue(jar, name) {
+    try {
+        for (var i = 0; i < jar.length; i++) {
+            if (jar[i].split("=")[0] === name) {
+                var v = jar[i].substring(name.length + 1);
+                try { return decodeURIComponent(v); } catch (eD) { return v; }
+            }
+        }
+    } catch (eJ) {}
+    return null;
+}
+
+function principalLangName(code) {
+    var c = String(code || "").toUpperCase();
+    if (c === "LAT") return "Latino";
+    if (c === "ESP" || c === "CAST") return "Castellano";
+    if (c === "SUB") return "Subtitulado";
+    return c || "VO";
+}
+
+// El sitio etiqueta las fuentes con emojis (surrogate pairs y simbolos BMP
+// como el rayo): se deja solo texto usable para el title entregado a Nuvio.
+function cleanServerLabel(label) {
+    return String(label || "")
+        .replace(/[\uD800-\uDFFF]+/g, "")
+        .replace(/[^\w\s\u00c0-\u024f+().,:\-]/g, "")
+        .replace(/\s+/g, " ").trim();
+}
+
+// Del HTML de la pagina/episodio: el token del boton "Principal" (el DOM
+// ordena Principal antes que Servidor 2; se confirma buscando la palabra
+// "Principal" detras del atributo).
+function extractPrincipalToken(html) {
+    if (!html) return null;
+    var re = /data-player-token="([^"]{40,})"/g;
+    var m;
+    var first = null;
+    while ((m = re.exec(html)) !== null) {
+        if (!first) first = m[1];
+        var tail = html.substring(m.index, m.index + 320);
+        if (tail.indexOf("Principal") !== -1) return m[1];
+    }
+    return first;
+}
+
+// GET de una pagina del sitio o del player capturando cookies en el jar dado.
+function fetchPageWithCookies(pageUrl, jar, referer) {
+    var headers = { "User-Agent": USER_AGENT_ALT, "Accept": "text/html,application/xhtml+xml" };
+    if (referer) headers["Referer"] = referer;
+    return fetchWithTimeout(pageUrl, { headers: headers }, 3000)
+        .then(function(res) {
+            if (!res || !res.ok) return null;
+            captureCookies(res, jar);
+            return textWithTimeout(res, 3000).then(function(html) { return html || ""; });
+        })
+        .catch(function() { return null; });
+}
+
+// TMDB titulo -> URL de pagina en sololatino.net via /api/search/suggest.
+// Serie: la base /serie/{slug} + /temporada-N/episodio-M. Pelicula: tal cual.
+function findPrincipalPageUrl(media, isTv, s, e) {
+    var q = String(media && media.title ? media.title : "").trim();
+    if (!q) return Promise.resolve(null);
+    var url = SL_SITE + "/api/search/suggest?q=" + encodeURIComponent(q);
+    return fetchWithTimeout(url, {
+        headers: {
+            "User-Agent": USER_AGENT_ALT,
+            "Accept": "application/json",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": SL_SITE + "/"
+        }
+    }, 2500)
+    .then(function(res) {
+        if (!res || !res.ok) return null;
+        return jsonWithTimeout(res, 2200).then(function(list) {
+            if (!list || !list.length) return null;
+            var want = normalizeTitleEs(media.title);
+            var wantYear = String(media.year || "");
+            var best = null;
+            var bestScore = -1;
+            for (var i = 0; i < list.length; i++) {
+                var it = list[i];
+                if (!it || !it.url) continue;
+                var u = String(it.url);
+                if (isTv && u.indexOf("/serie/") === -1) continue;
+                if (!isTv && u.indexOf("/pelicula/") === -1) continue;
+                var score = 0;
+                var got = normalizeTitleEs(it.title || "");
+                if (got && got === want) score += 4;
+                else if (got && (got.indexOf(want) !== -1 || want.indexOf(got) !== -1)) score += 2;
+                if (wantYear && String(it.year || "") === wantYear) score += 2;
+                if (score > bestScore) { bestScore = score; best = it; }
+            }
+            if (!best || bestScore <= 0) return null;
+            var base = String(best.url);
+            if (base.charAt(0) === "/") base = SL_SITE + base;
+            if (isTv && !/temporada-\d+\/episodio-\d+/.test(base)) {
+                base = base.replace(/\/+$/, "") + "/temporada-" + s + "/episodio-" + e;
+            }
+            return base;
+        });
+    })
+    .catch(function() { return null; });
+}
+
+// POST /api/player-url. Exige cookies de sesion (XSRF-TOKEN capturado de la
+// pagina o de /sanctum/csrf-cookie) y X-SL-Render recalculado por intento.
+function postPlayerUrl(token, pageUrl, jar, isRetry) {
+    var headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "User-Agent": USER_AGENT_ALT,
+        "Origin": SL_SITE,
+        "Referer": pageUrl,
+        "X-SL-Render": slRenderToken(token)
+    };
+    var xsrf = jarCookieValue(jar, "XSRF-TOKEN");
+    if (xsrf) headers["X-XSRF-TOKEN"] = xsrf;
+    var ck = cookieHeader(jar);
+    if (ck) headers["Cookie"] = ck;
+    return fetchWithTimeout(SL_SITE + "/api/player-url", {
+        method: "POST",
+        headers: headers,
+        body: JSON.stringify({ t: token })
+    }, 2500)
+    .then(function(res) {
+        if (!res) return null;
+        captureCookies(res, jar);
+        if (res.status === 403 && !isRetry) {
+            logDiag("Principal: /api/player-url 403, reintento con minuto recalculado");
+            return postPlayerUrl(token, pageUrl, jar, true);
+        }
+        if (!res.ok) {
+            logDiag("Principal: /api/player-url HTTP " + res.status);
+            return null;
+        }
+        return jsonWithTimeout(res, 2200).then(function(d) {
+            return (d && d.url) ? String(d.url) : null;
+        });
+    })
+    .catch(function() { return null; });
+}
+
+// Cuerpo form-urlencoded para s.php (mismo orden de campos que el player web).
+function sPhpBody(params) {
+    var parts = [];
+    for (var k in params) {
+        if (Object.prototype.hasOwnProperty.call(params, k) && params[k] !== undefined && params[k] !== null) {
+            parts.push(k + "=" + encodeURIComponent(String(params[k])));
+        }
+    }
+    return parts.join("&");
+}
+
+function sPhpPost(bodyStr, referer, jar) {
+    var headers = {
+        "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+        "Accept": "application/json, text/plain, */*",
+        "User-Agent": USER_AGENT_ALT,
+        "Origin": SL_PLAYER,
+        "Referer": referer
+    };
+    var ck = cookieHeader(jar);
+    if (ck) headers["Cookie"] = ck;
+    return fetchWithTimeout(SL_PLAYER + "/s.php", { method: "POST", headers: headers, body: bodyStr }, 2200)
+        .then(function(res) {
+            if (!res) return null;
+            captureCookies(res, jar);
+            if (!res.ok) return null;
+            return jsonWithTimeout(res, 2000);
+        })
+        .catch(function() { return null; });
+}
+
+// Del HTML del player /f/{key}: _t (tok), _qk (rt troceado) y _qc (key).
+// rt = qk[1]+qk[3]+qk[0]+qk[2]; tk = FNV-1a32(rt + "|clk|" + key).
+function parsePlayerPage(html, playerUrl) {
+    if (!html || looksLikeHardBlock(html)) return null;
+    var t = html.match(/(?:^|[^\w])_t\s*=\s*'([0-9a-f]{16,64})'/i);
+    var qk = html.match(/_qk\s*=\s*\[([^\]]+)\]/);
+    var qc = html.match(/(?:^|[^\w])_qc\s*=\s*"([^"]+)"/);
+    if (!t || !qk || !qc) return null;
+    var parts = [];
+    var chunkRe = /"([^"]*)"/g;
+    var cm;
+    while ((cm = chunkRe.exec(qk[1])) !== null) parts.push(cm[1]);
+    if (parts.length < 4) return null;
+    var rt = parts[1] + parts[3] + parts[0] + parts[2];
+    return {
+        tok: t[1],
+        rt: rt,
+        tk: fnv1a32hex(rt + "|clk|" + qc[1]),
+        key: qc[1],
+        referer: playerUrl
+    };
+}
+
+// Handshake s.php y resolucion de todas las fuentes seleccionadas.
+// Devuelve candidatos [{kind,url,proxied?,lang,label}] sin verificar.
+function principalCollect(session, jar) {
+    var base = { tok: session.tok, rt: session.rt, tk: session.tk, ao: SL_SITE };
+    var referer = session.referer;
+    // 1) click de sesion (el server exige "click" antes de servir fuentes)
+    return sPhpPost(sPhpBody({ a: "click", tok: base.tok, ts: "1", rt: base.rt, tk: base.tk, ao: base.ao }), referer, jar)
+    .then(function() {
+        // 2) lista de fuentes por idioma
+        return sPhpPost(sPhpBody({ a: "1", tok: base.tok, rt: base.rt, tk: base.tk, ao: base.ao }), referer, jar);
+    })
+    .then(function(list) {
+        if (!list || !list.langs_s) return [];
+        var perLang = list.langs_s;
+        var langs = [];
+        for (var lg in perLang) {
+            if (Object.prototype.hasOwnProperty.call(perLang, lg)) langs.push(lg);
+        }
+        langs.sort(function(a, b) {
+            var pa = a === "LAT" ? 0 : (a === "ESP" || a === "CAST" ? 1 : 2);
+            var pb = b === "LAT" ? 0 : (b === "ESP" || b === "CAST" ? 1 : 2);
+            return pa - pb;
+        });
+        var cands = [];
+        for (var i = 0; i < langs.length && cands.length < PRINCIPAL_MAX_SOURCES; i++) {
+            var arr = perLang[langs[i]] || [];
+            for (var j = 0; j < arr.length && cands.length < PRINCIPAL_MAX_SOURCES; j++) {
+                if (j >= PRINCIPAL_MAX_PER_LANG) break;
+                var lbl = cleanServerLabel(arr[j] && arr[j][0]);
+                var id = arr[j] && arr[j][1];
+                if (!lbl || !id) continue;
+                var low = lbl.toLowerCase();
+                if (low.indexOf("descarga") !== -1 || low.indexOf("download") !== -1) continue;
+                cands.push({ id: id, label: lbl, lang: principalLangName(langs[i]) });
+            }
+        }
+        if (!cands.length) {
+            logDiag("Principal: s.php sin fuentes seleccionadas (langs_s vacio o filtrado)");
+            return [];
+        }
+        logDiag("Principal: " + cands.length + " fuentes seleccionadas (s.php a=1), resolviendo...");
+        // 3) por fuente: click(v) -> a=2(v) en paralelo (el player web hace lo
+        // mismo tras el click; el a=2 trae la URL real o el 302 MediaFire)
+        return Promise.all(cands.map(function(cand) {
+            return sPhpPost(sPhpBody({ a: "click", tok: base.tok, v: cand.id, ts: "1", rt: base.rt, tk: base.tk, ao: base.ao }), referer, jar)
+            .then(function() {
+                return sPhpPost(sPhpBody({ a: "2", v: cand.id, tok: base.tok, rt: base.rt, tk: base.tk, ao: base.ao }), referer, jar);
+            })
+            .then(function(d) {
+                if (!d || !d.u) return null;
+                var u = String(d.u);
+                if (d.type === "mp4" || u.charAt(0) === "/") {
+                    // MP4 relativo (/p.php?v=..&ps=..): 302 a MediaFire.
+                    return { kind: "mp4", url: SL_PLAYER + u, lang: cand.lang, label: cand.label };
+                }
+                var proxied = SL_PLAYER + "/p.php?url=" + encodeURIComponent(u) +
+                    (d.sig ? "&sig=" + encodeURIComponent(String(d.sig)) : "");
+                return { kind: "hls", url: u, proxied: proxied, lang: cand.lang, label: cand.label };
+            })
+            .catch(function() { return null; });
+        }));
+    })
+    .then(function(resolved) {
+        var got = [];
+        for (var r = 0; r < (resolved || []).length; r++) {
+            if (resolved[r] && resolved[r].url) got.push(resolved[r]);
+        }
+        if (!got.length) {
+            logDiag("Principal: s.php no entrego URL de ninguna fuente (a=2 vacio)");
+        }
+        return got;
+    });
+}
+
+function principalBuildStream(cand, verified, playerUrl) {
+    var headers;
+    if (cand.kind === "mp4") {
+        headers = { "User-Agent": USER_AGENT_ALT, "Referer": playerUrl };
+    } else {
+        // El master (directo o via p.php) y sus playlists reescritas se piden
+        // con Referer/Origin del player; el p.php reescribe server-side las
+        // sub-URLs, y los segmentos salen al CDN (ibyteimg) o al proxy.
+        headers = { "User-Agent": USER_AGENT_ALT, "Referer": playerUrl, "Origin": SL_PLAYER };
+    }
+    return {
+        name: "SoloLatino",
+        title: verified.quality + " \u00b7 Principal " + cand.label + " (" + cand.lang + ")",
+        url: verified.url,
+        quality: verified.quality,
+        headers: headers,
+        alive: verified.alive === undefined ? true : verified.alive
+    };
+}
+
+// Verificacion secuencial (presupuesto vigiado): HLS intenta la URL directa
+// primero (menos saltos = menos lag que el proxy p.php) y si no, la proxied
+// con sig; MP4 va por el Range probe de verifyM3u8 (sigue el 302 a MediaFire).
+function principalVerifyAll(cands, playerUrl) {
+    var streams = [];
+    var seen = [];
+    var order = [];
+    var index = 0;
+    function next() {
+        if (index >= cands.length) return Promise.resolve(streams);
+        if (tvRemaining() < PRINCIPAL_VERIFY_FLOOR_MS) return Promise.resolve(streams);
+        var cand = cands[index++];
+        var headers = { "User-Agent": USER_AGENT_ALT, "Referer": playerUrl };
+        if (cand.kind === "hls") headers["Origin"] = SL_PLAYER;
+        var tryRaw = (cand.kind === "hls" && cand.url)
+            ? verifyM3u8(cand.url, headers, "720p")
+            : Promise.resolve({ alive: false });
+        return tryRaw.then(function(resRaw) {
+            if (resRaw && (resRaw.alive === true || resRaw.alive === 2)) {
+                return { url: cand.url, quality: resRaw.quality, alive: resRaw.alive };
+            }
+            var fallbackUrl = cand.kind === "hls" ? cand.proxied : cand.url;
+            if (!fallbackUrl) return null;
+            return verifyM3u8(fallbackUrl, headers, "720p").then(function(resPx) {
+                if (!resPx || resPx.alive === false) return null;
+                return { url: fallbackUrl, quality: resPx.quality, alive: resPx.alive };
+            });
+        })
+        .then(function(verified) {
+            if (verified && seen.indexOf(verified.url) === -1) {
+                seen.push(verified.url);
+                order.push(verified.url);
+                streams.push(principalBuildStream(cand, verified, playerUrl));
+            }
+            return next();
+        })
+        .catch(function() { return next(); });
+    }
+    return next();
+}
+
+// Ruta completa. SIEMPRE resuelve a un array (vacio si algo fallo).
+function resolvePrincipalRoute(media, isTv, s, e) {
+    if (tvRemaining() < PRINCIPAL_MIN_REMAINING_MS) return Promise.resolve([]);
+    var siteJar = [];
+    var playerJar = [];
+    var playerUrl = "";
+    return findPrincipalPageUrl(media, isTv, s, e)
+    .then(function(pageUrl) {
+        if (!pageUrl) {
+            logDiag("Principal: sin pagina en sololatino.net (suggest sin match)");
+            return null;
+        }
+        if (tvRemaining() < PRINCIPAL_BAIL_MS) return null;
+        return fetchPageWithCookies(pageUrl, siteJar, SL_SITE + "/").then(function(html) {
+            if (!html) {
+                logDiag("Principal: pagina sin cuerpo (HTTP/bloqueo " + pageUrl.replace(/^https?:\/\/[^/]+/i, "") + ")");
+                return null;
+            }
+            if (looksLikeHardBlock(html)) {
+                logDiag("Principal: sololatino.net detras de challenge Cloudflare");
+                return null;
+            }
+            var tok = extractPrincipalToken(html);
+            if (!tok) {
+                logDiag("Principal: sin data-player-token en la pagina");
+                return null;
+            }
+            var pre;
+            if (jarCookieValue(siteJar, "XSRF-TOKEN")) {
+                pre = Promise.resolve(true);
+            } else {
+                // El app.js pide /sanctum/csrf-cookie cuando no hay cookie XSRF.
+                pre = fetchWithTimeout(SL_SITE + "/sanctum/csrf-cookie", {
+                    headers: { "User-Agent": USER_AGENT_ALT, "Accept": "application/json", "Referer": pageUrl }
+                }, 2000)
+                .then(function(res) { if (res) captureCookies(res, siteJar); return true; })
+                .catch(function() { return true; });
+            }
+            return pre.then(function() { return { token: tok, pageUrl: pageUrl }; });
+        });
+    })
+    .then(function(info) {
+        if (!info || tvRemaining() < PRINCIPAL_BAIL_MS) return null;
+        return postPlayerUrl(info.token, info.pageUrl, siteJar, false);
+    })
+    .then(function(pUrl) {
+        if (!pUrl) return null;
+        if (pUrl.indexOf("player.pelisserieshoy.com") === -1) {
+            logDiag("Principal: /api/player-url devolvio la ruta legacy, no aporta nada nuevo");
+            return null;
+        }
+        playerUrl = pUrl;
+        if (tvRemaining() < PRINCIPAL_BAIL_MS) return null;
+        return fetchPageWithCookies(pUrl, playerJar, SL_SITE + "/").then(function(html) {
+            if (!html) {
+                logDiag("Principal: player sin cuerpo (et/etds rechazados o bloqueo)");
+                return null;
+            }
+            return parsePlayerPage(html, pUrl);
+        });
+    })
+    .then(function(session) {
+        // null = cadena cortada en una etapa anterior (sin pagina, sin token,
+        // sin player-url, sin player). Solo con sesion real se toca s.php.
+        if (!session || tvRemaining() < PRINCIPAL_BAIL_MS) return [];
+        return principalCollect(session, playerJar);
+    })
+    .then(function(cands) {
+        var valid = [];
+        for (var i = 0; i < (cands || []).length; i++) {
+            if (cands[i] && cands[i].url) valid.push(cands[i]);
+        }
+        if (!valid.length) return [];
+        return principalVerifyAll(valid, playerUrl);
+    })
+    .catch(function(eP) {
+        logDiag("Principal: fallo capturado " + (eP && eP.message ? eP.message : ""));
+        return [];
+    });
+}
+
+// ==========================================
 // 10. FUNCION PRINCIPAL DE NUVIO (getStreams)
 // ==========================================
 
@@ -2042,6 +2723,22 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
         var targetKeys = buildTargetKeys(media, isTv, s, e);
         if (isTv) logDiag("claves TV: " + targetKeys.join(" , "));
 
+        // v2.6: la ruta PLAYER PRINCIPAL corre primero (player.pelisserieshoy.com,
+        // Player+ MP4 de MediaFire + fuentes por idioma que el sitio ya no
+        // expone via embed69). Si entrega al menos un stream verificado se
+        // entrega SOLO esa lista; si falla (Cloudflare, tokens, red,
+        // presupuesto) se cae a las rutas legacy de siempre, intactas.
+        return resolvePrincipalRoute(media, isTv, s, e).then(function(pStreams) {
+            if (pStreams && pStreams.length >= 1) {
+                var ordP = [];
+                for (var op = 0; op < pStreams.length; op++) ordP.push(pStreams[op].url);
+                return finishStreams(pStreams, ordP);
+            }
+            logDiag("Principal sin resultado -> rutas legacy (pelispedia/embed69)");
+            return legacyRoutes();
+        });
+
+        function legacyRoutes() {
         var candidateUrls = [];
         for (var k = 0; k < targetKeys.length; k++) {
             candidateUrls.push(MIRROR_URL + "/vidurl/" + targetKeys[k] + "/");
@@ -2209,6 +2906,7 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
                 return finishStreams(streams, order);
             });
         });
+        } // legacyRoutes
     });
 }
 
