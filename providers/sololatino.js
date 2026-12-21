@@ -134,7 +134,7 @@
  *  - Orden de rutas pelispedia.mov/vidurl primero, embed69 de respaldo.
  *  - Claves TV {imdb}-SxEE con episodio a 2 digitos.
  *  - Dedupe por URL + descarga-skip para mediafire/mega/1fichier/pixeldrain.
- *  - Diagnostico por console.error con tag [SoloLatino][v2.6].
+ *  - Diagnostico por console.error con tag [SoloLatino][v2.7].
  *
  * v2.4.1 (2026-12): HAR del usuario del 26-12-19 (repo Testing-HAR-files).
  *  - StreamWish: audinifer.com es el front vivo actual (el navegador real
@@ -187,6 +187,45 @@
  *     PLAYBACK del master latencywriter-uplink necesitan header Origin del
  *     worker (probado: 403 sin Origin con Referer correcto; 200 con el). Se
  *     anade al POST y a los headers del stream entregado.
+ *
+ * Cambios v2.7 (2026-12-21) - PRINCIPAL DETRAS DE CLOUDFLARE + STREAMWISH:
+ *  Pruebas en vivo del 21-12 (sandbox + PC del usuario) cerraron el diagnostico:
+ *  1) sololatino.net esta DETRAS DE CLOUDFLARE BOT-MANAGEMENT con challenge
+ *     gestionado ("Just a moment...", header cf-mitigated: challenge) para
+ *     TODA peticion no-navegador: GET /pelicula/paranorman (403 challenge),
+ *     GET /api/search/suggest (403 challenge), www. tambien (403). El
+ *     navegador del usuario pasa porque ya resolvio el challenge y guarda
+ *     cf_clearance; Node/Hermes/QuickJS NO pueden resolverlo (es JS+TLS del
+ *     navegador real, cf_clearance va ligado a IP+UA y caduca). Por eso la
+ *     ruta Principal nunca arranca: "suggest sin match" era en realidad el
+ *     challenge del WAF. La ruta NO es posible fuera de un navegador; se
+ *     conserva pero degradando con gracia:
+ *       a) DESCUBRIMIENTO POR SLUG DIRECTO ANTES QUE suggest: los HAR dan el
+ *          patron real /serie/garfield-2026/temporada-1/episodio-1 y
+ *          /pelicula/paranorman (serie: slug con year; pelicula: sin). Se
+ *          prueban /serie/{slug}/... y /serie/{slug}-{year}/... (y espejo
+ *          para pelicula) con 1 GET; suggest queda de respaldo si el slug
+ *          difiere del titulo TMDB y la web responde.
+ *       b) CACHE NEGATIVA: al primer challenge detectado (looksLikeHardBlock
+ *          o 403 con cuerpo challenge) se apaga la ruta 15 minutos (var
+ *          SL_PRINCIPAL_BLOCKED_UNTIL): cero peticiones muertas por cada
+ *          getStreams mientras el WAF siga cerrado; se reintenta solo pasado
+ *          el plazo (si el sitio relaja, la ruta vuelve sola).
+ *       c) LOG honesto: "sololatino.net tras challenge Cloudflare (ruta
+ *          Principal en pausa 15 min)" en vez de "suggest sin match".
+ *  2) STREAMWISH: los espejos con loader (hglink/strwish/streamwish.to)
+ *     sirven un shell de 452b "Page is loading" + main.js ofuscado que hace
+ *     location.href = dominio nuevo + path (desofuscado en sandbox: hglink,
+ *     strwish y streamwish.to comparten el MISMO main.js y redirigen a
+ *     niramirus.com, host real). audinifer/hanerix no tienen loader. Fix:
+ *       a) niramirus.com anadido como espejo final de la cadena.
+ *       b) DETECCION DE ARCHIVO MUERTO: la pagina real de niramirus/audinifer
+ *          para IDs borrados dice "File is no longer available as it expired
+ *          or has been deleted" (297b). Al verlo se corta TODA la cadena de
+ *          espejos para ese ID de inmediato (antes se probaban los 7 espejos
+ *          y se logueaban 6 fallos por embed muerto; ahora 1 peticion).
+ *          Verificado en vivo: los IDs de Secreto Millonario y Garfield S1E1
+ *          estan expirados (por eso streamwish daba "sin m3u8" en ambos).
  *
  * Cambios v2.6 (2026-12) - RUTA PLAYER PRINCIPAL (player.pelisserieshoy.com):
  *  HAR 26-12-21 del usuario (6 sesiones + HTML de la pagina + log de consola,
@@ -253,7 +292,13 @@ var PRINCIPAL_VERIFY_FLOOR_MS = 12000;
 var PRINCIPAL_MAX_PER_LANG = 4;
 var PRINCIPAL_MAX_SOURCES = 8;
 
-var LOG_TAG = "[SoloLatino][v2.6]";
+// v2.7: cache negativa del challenge Cloudflare de sololatino.net. Al primer
+// challenge detectado la ruta Principal se apaga 15 min (0 peticiones
+// muertas por getStreams); pasado el plazo se vuelve a sondear 1 vez.
+var SL_PRINCIPAL_BLOCK_MS = 15 * 60000;
+var SL_PRINCIPAL_BLOCKED_UNTIL = 0;
+
+var LOG_TAG = "[SoloLatino][v2.7]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -1596,12 +1641,19 @@ function resolveStreamWish(url) {
         mirrors.push("https://hanerix.com/e/" + idMatch[1]);
         mirrors.push("https://strwish.com/e/" + idMatch[1]);
         mirrors.push("https://streamwish.to/e/" + idMatch[1]);
+        // v2.7: objetivo real del loader JS (main.js desofuscado en sandbox:
+        // hglink/strwish/streamwish.to comparten loader y redirigen aqui).
+        mirrors.push("https://niramirus.com/e/" + idMatch[1]);
     }
 
     // v2.2: un master INCIERTO (timeout x2) ya no corta la cadena. Se guarda
     // como resultado de reserva y se siguen probando espejos; si otro espejo
     // del mismo ID entrega un master verificado-vivo, gana ese.
     var fallbackResult = null;
+    // v2.7: "File is no longer available as it expired or has been deleted"
+    // (pagina real de niramirus/audinifer, 297b) = el archivo esta muerto en
+    // TODOS los espejos (comparten almacen). Se corta la cadena completa.
+    var fileDead = false;
 
     function tryStreamWish(candidates, idx) {
         if (idx >= candidates.length) return Promise.resolve(fallbackResult);
@@ -1622,6 +1674,15 @@ function resolveStreamWish(url) {
             }
             var finalUrl = res.url || curUrl;
             return textWithTimeout(res, NETWORK_TIMEOUT).then(function(html) {
+                if (html && html.indexOf("expired or has been deleted") !== -1) {
+                    fileDead = true;
+                    logDiag("streamwish: archivo expirado/borrado (definitivo), cadena cortada");
+                    return null;
+                }
+                if (html && html.indexOf("Page is loading") !== -1 && html.indexOf("main.js") !== -1) {
+                    logDiag("streamwish: shell loader en " + finalUrl.replace(/^https?:\/\//i, "") + " (redirige por JS, sin m3u8 ahi)");
+                    return null;
+                }
                 var streamUrl = extractStreamWishM3u8(html, finalUrl);
                 if (streamUrl) {
                     if (streamUrl.indexOf("//") === 0) streamUrl = "https:" + streamUrl;
@@ -1636,6 +1697,7 @@ function resolveStreamWish(url) {
             });
         })
         .then(function(result) {
+            if (fileDead) return fallbackResult;
             if (result && result.alive === true) return result;
             if (result && !fallbackResult) {
                 fallbackResult = result;
@@ -2348,6 +2410,45 @@ function findPrincipalPageUrl(media, isTv, s, e) {
     .catch(function() { return null; });
 }
 
+// v2.7: candidatos de pagina DIRECTOS por slug. Los HAR reales dan el patron:
+//   serie    = /serie/{slug}-{year?}/temporada-N/episodio-M (garfield-2026)
+//   pelicula = /pelicula/{slug} (paranorman, sin year)
+// Se prueban ambas variantes; suggest queda como respaldo si la web responde.
+function principalDirectCandidates(media, isTv, s, e) {
+    var q = String(media && media.title ? media.title : "").trim();
+    if (!q) return [];
+    var kebab = normalizeTitleEs(q).replace(/\s+/g, "-");
+    if (!kebab) return [];
+    var year = String(media && media.year ? media.year : "");
+    var out = [];
+    if (isTv) {
+        var ep = "/temporada-" + s + "/episodio-" + e;
+        out.push(SL_SITE + "/serie/" + kebab + ep);
+        if (year) out.push(SL_SITE + "/serie/" + kebab + "-" + year + ep);
+    } else {
+        out.push(SL_SITE + "/pelicula/" + kebab);
+        if (year) out.push(SL_SITE + "/pelicula/" + kebab + "-" + year);
+    }
+    return out.slice(0, 3);
+}
+
+// v2.7: GET con status + cuerpo (distingue 404 real de challenge Cloudflare)
+// capturando cookies en el jar. Nunca lanza.
+function fetchPageWithStatus(pageUrl, jar, referer) {
+    var headers = { "User-Agent": USER_AGENT_ALT, "Accept": "text/html,application/xhtml+xml" };
+    if (referer) headers["Referer"] = referer;
+    return fetchWithTimeout(pageUrl, { headers: headers }, 2800)
+        .then(function(res) {
+            if (!res) return { status: 0, html: "" };
+            captureCookies(res, jar);
+            if (!res.ok) return { status: res.status, html: "" };
+            return textWithTimeout(res, 2800).then(function(html) {
+                return { status: res.status, html: html || "" };
+            });
+        })
+        .catch(function() { return { status: 0, html: "" }; });
+}
+
 // POST /api/player-url. Exige cookies de sesion (XSRF-TOKEN capturado de la
 // pagina o de /sanctum/csrf-cookie) y X-SL-Render recalculado por intento.
 function postPlayerUrl(token, pageUrl, jar, isRetry) {
@@ -2578,43 +2679,87 @@ function principalVerifyAll(cands, playerUrl) {
 // Ruta completa. SIEMPRE resuelve a un array (vacio si algo fallo).
 function resolvePrincipalRoute(media, isTv, s, e) {
     if (tvRemaining() < PRINCIPAL_MIN_REMAINING_MS) return Promise.resolve([]);
+    // v2.7: si el challenge Cloudflare nos mordio hace poco, cero peticiones.
+    if (tvNow() < SL_PRINCIPAL_BLOCKED_UNTIL) {
+        logDiag("Principal: sololatino.net en pausa por challenge Cloudflare (" +
+            Math.ceil((SL_PRINCIPAL_BLOCKED_UNTIL - tvNow()) / 60000) + " min)");
+        return Promise.resolve([]);
+    }
     var siteJar = [];
     var playerJar = [];
     var playerUrl = "";
-    return findPrincipalPageUrl(media, isTv, s, e)
-    .then(function(pageUrl) {
-        if (!pageUrl) {
-            logDiag("Principal: sin pagina en sololatino.net (suggest sin match)");
-            return null;
-        }
-        if (tvRemaining() < PRINCIPAL_BAIL_MS) return null;
-        return fetchPageWithCookies(pageUrl, siteJar, SL_SITE + "/").then(function(html) {
-            if (!html) {
-                logDiag("Principal: pagina sin cuerpo (HTTP/bloqueo " + pageUrl.replace(/^https?:\/\/[^/]+/i, "") + ")");
+    var siteBlocked = false;
+
+    // 1) paginas directas por slug (1 GET por candidato; el patron sale de
+    //    los HAR del usuario). Con challenge se activa la cache negativa.
+    var cands = principalDirectCandidates(media, isTv, s, e);
+    var idx = 0;
+    function tryDirect() {
+        if (idx >= cands.length) return Promise.resolve(null);
+        if (tvRemaining() < PRINCIPAL_BAIL_MS) return Promise.resolve(null);
+        var url = cands[idx++];
+        return fetchPageWithStatus(url, siteJar, SL_SITE + "/").then(function(r) {
+            if (r.html && !looksLikeHardBlock(r.html)) {
+                var tok = extractPrincipalToken(r.html);
+                if (tok) return { token: tok, pageUrl: url };
+                logDiag("Principal: pagina " + url.replace(/^https?:\/\/[^/]+/i, "") + " sin data-player-token");
+                return tryDirect();
+            }
+            if (r.status === 403 || looksLikeHardBlock(r.html)) {
+                SL_PRINCIPAL_BLOCKED_UNTIL = tvNow() + SL_PRINCIPAL_BLOCK_MS;
+                siteBlocked = true;
+                logDiag("Principal: sololatino.net tras challenge Cloudflare (ruta en pausa 15 min)");
                 return null;
             }
-            if (looksLikeHardBlock(html)) {
-                logDiag("Principal: sololatino.net detras de challenge Cloudflare");
-                return null;
-            }
-            var tok = extractPrincipalToken(html);
-            if (!tok) {
-                logDiag("Principal: sin data-player-token en la pagina");
-                return null;
-            }
-            var pre;
-            if (jarCookieValue(siteJar, "XSRF-TOKEN")) {
-                pre = Promise.resolve(true);
-            } else {
-                // El app.js pide /sanctum/csrf-cookie cuando no hay cookie XSRF.
-                pre = fetchWithTimeout(SL_SITE + "/sanctum/csrf-cookie", {
-                    headers: { "User-Agent": USER_AGENT_ALT, "Accept": "application/json", "Referer": pageUrl }
-                }, 2000)
-                .then(function(res) { if (res) captureCookies(res, siteJar); return true; })
-                .catch(function() { return true; });
-            }
-            return pre.then(function() { return { token: tok, pageUrl: pageUrl }; });
+            return tryDirect();
         });
+    }
+
+    function trySuggest() {
+        // Respaldo solo si la web RESPONDIO (sin challenge) y el slug difiere.
+        if (siteBlocked) return Promise.resolve(null);
+        if (tvRemaining() < PRINCIPAL_BAIL_MS) return Promise.resolve(null);
+        return findPrincipalPageUrl(media, isTv, s, e)
+        .then(function(pageUrl) {
+            if (!pageUrl) {
+                logDiag("Principal: sin pagina en sololatino.net (ni slug directo ni suggest)");
+                return null;
+            }
+            return fetchPageWithStatus(pageUrl, siteJar, SL_SITE + "/").then(function(r) {
+                if (!r.html || looksLikeHardBlock(r.html)) {
+                    if (r.status === 403 || looksLikeHardBlock(r.html)) {
+                        SL_PRINCIPAL_BLOCKED_UNTIL = tvNow() + SL_PRINCIPAL_BLOCK_MS;
+                        logDiag("Principal: sololatino.net tras challenge Cloudflare (ruta en pausa 15 min)");
+                    }
+                    return null;
+                }
+                var tok = extractPrincipalToken(r.html);
+                if (!tok) {
+                    logDiag("Principal: sin data-player-token en la pagina");
+                    return null;
+                }
+                return { token: tok, pageUrl: pageUrl };
+            });
+        });
+    }
+
+    return tryDirect()
+    .then(function(hit) { return hit || trySuggest(); })
+    .then(function(info) {
+        if (!info || tvRemaining() < PRINCIPAL_BAIL_MS) return null;
+        // Cookies XSRF para el POST (la pagina directa ya las captura; si no
+        // hay, se piden a /sanctum/csrf-cookie igual que hace el app.js).
+        var pre;
+        if (jarCookieValue(siteJar, "XSRF-TOKEN")) {
+            pre = Promise.resolve(true);
+        } else {
+            pre = fetchWithTimeout(SL_SITE + "/sanctum/csrf-cookie", {
+                headers: { "User-Agent": USER_AGENT_ALT, "Accept": "application/json", "Referer": info.pageUrl }
+            }, 2000)
+            .then(function(res) { if (res) captureCookies(res, siteJar); return true; })
+            .catch(function() { return true; });
+        }
+        return pre.then(function() { return info; });
     })
     .then(function(info) {
         if (!info || tvRemaining() < PRINCIPAL_BAIL_MS) return null;
