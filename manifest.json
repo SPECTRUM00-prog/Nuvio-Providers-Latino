@@ -5,8 +5,8 @@
     {
       "id": "cinecalidad",
       "name": "CineCalidad",
-      "description": "Películas y Series en Latino Full HD dual-site: cinecalidad.org (API wp-api/v1, catálogo nuevo, slug exacto por TMDB) + cinecalidad.am (respaldo online y magnets P2P Dual). v3.0: FIX del gate pg_challenge de vimeos.net (POST con Origin + header X-XVS-Playback verificado en master HLS), chequeo de salud del master (403/502 x2 descarta nodos muertos que dejaban a Nuvio en 'cargando buffer'), anti-matching por tokens (Rio ya no matchea 'Rio 2' ni 'diario de greg'), videoapp.zip deduplicado por código. Compatible NuvioTV QuickJS.",
-      "version": "3.0.0",
+      "description": "Películas y Series en Latino Full HD dual-site: cinecalidad.org (API wp-api/v1, catálogo nuevo, slug exacto por TMDB) + cinecalidad.am (respaldo online y magnets P2P Dual). v3.1: SERIES en ambos sitios (HARs Garfield 2026) - .am episodio directo /ver-el-episodio/tmdb-{id}-s{s}-e{e} (1 peticion) y .org player de episodios SIN d=1 (d=1 solo entregaba descargas cifradas: ahora data.embeds vimeos+videoapp Dual 1080p) + match de episodio por episode_number con postsPerPage=100 (el orden no es secuencial: E1 va despues de E17). v3.0: FIX gate pg_challenge de vimeos (POST con Origin + X-XVS-Playback), health-check del master, anti-matching por tokens, videoapp dedupe. Compatible NuvioTV QuickJS.",
+      "version": "3.1.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
@@ -38,11 +38,12 @@
     {
       "id": "lamovie",
       "name": "LaMovie",
-      "description": "Películas en Español Latino desde LaMovie (wp-api v1 + Vimeos HLS). v2.4: FIX del gate pg_challenge de vimeos.net (POST con Origin + header X-XVS-Playback en el stream), health-check del master, videoapp.zip como respaldo deduplicado. Compatible NuvioTV QuickJS.",
-      "version": "2.4.0",
+      "description": "Películas y SERIES en Español Latino desde LaMovie (wp-api v1 + Vimeos HLS). v2.5: soporte TV completo (search postType=any -> episodes/list postsPerPage=100 -> player por postId; embeds vimeos ?tt= + videoapp, match por episode_number, paginación hasta 3 páginas). v2.4: FIX gate pg_challenge de vimeos (POST con Origin + X-XVS-Playback en el stream), health-check del master, videoapp.zip como respaldo deduplicado. Compatible NuvioTV QuickJS.",
+      "version": "2.5.0",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
-        "movie"
+        "movie",
+        "tv"
       ],
       "filename": "providers/lamovie.js",
       "enabled": true,
@@ -54,7 +55,7 @@
       "id": "sololatino",
       "name": "SoloLatino",
       "description": "Peliculas y Series en Espanol Latino desde SoloLatino. v2.7: diagnostico cerrado en vivo - sololatino.net esta detras del challenge Cloudflare (cf-mitigated: challenge a TODO cliente no-navegador; cf_clearance del navegador no es portable), asi que la ruta Player Principal (player.pelisserieshoy.com, protocolo decodificado al 100% y listo: token Laravel -> /api/player-url con X-SL-Render -> et/etds -> s.php) corre con descubrimiento por slug directo (patron /serie/{slug}-{year}/temporada-N/episodio-M de los HAR) y cache negativa de 15 min al detectar el challenge; si el sitio relaja el WAF, la ruta revive sola. StreamWish: niramirus.com (objetivo real del loader JS desofuscado) anadido como espejo y deteccion de archivo expirado/borrado que corta la cadena al primer aviso (1 peticion en vez de 7). Hereda v2.6: cadena Principal completa + verificacion de calidad; v2.5: gate ALTCHA voe con PoW adaptativo; v2.4: resolver VidHigh (AES-128 del player oficial); v2.3: reintento UA Firefox; v2.2.x: rescate voe por idioma, health-check de masters.",
-      "version": "2.6",
+      "version": "2.7",
       "author": "SPECTRUM00-prog",
       "supportedTypes": [
         "movie",
