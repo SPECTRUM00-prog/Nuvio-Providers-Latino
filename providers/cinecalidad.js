@@ -5,6 +5,28 @@
  *   2. Streaming P2P / Torrents: Nuvio Engine (Magnets Dual Latino 1080p / 720p desde .am)
  * Reglas Hermes: ES5 estricto, 100% Promesas, Zero-Dependencies, Fast Timeout (<= 2800ms)
  *
+ * Cambios v3.1 (2026-12-23) - SERIES EN .org Y .am (HARs del 22-12, Garfield 2026):
+ *  1) FIX org player de episodios: se llamaba con &d=1&s={s} y esa variante
+ *     responde SOLO descargas cifradas (1fichier/mediafire/megaup con ?hackstore=,
+ *     no reproducibles) -> "0 embeds online". La variante correcta (HAR
+ *     cinecalidad.org 22-40-48) es SIN s NI d:
+ *     /player?demo=0&parentType=tvshows&postId={id} -> data.embeds[] con
+ *     vimeos (embed-{code}.html, Dual 1080p) + videoapp.zip/e/tv/{tmdb}/{s}/{e}.
+ *  2) FIX matching de episodio: episodes/list con paginacion por defecto (15)
+ *     deja fuera episodios y el orden NO es secuencial (Garfield S1: E1 = _id
+ *     78759 aparece DESPUES de E17; el respaldo posicional posts[e-1] tomaba
+ *     el post de E3 para un pedido de E1). Ahora: postsPerPage=100 (HAR: los
+ *     17 eps en 1 pagina, last_page=1) + match por episode_number/season_number
+ *     (campos de la API), slug como respaldo, y si last_page>1 se itera hasta
+ *     3 paginas. Respaldo posicional ELIMINADO.
+ *  3) SERIES .am: los episodios ya no se enlazan como {slug}-{s}x{e} sino
+ *     /ver-el-episodio/tmdb-{tmdbId}-s{s}-e{e}/ (HAR www.cinecalidad.am
+ *     22-38-54: tmdb-255834-s1-e1). La pagina de episodio trae el player
+ *     dooplay con li[data-option] (vimeos + videoapp, sin btoa: el zopass lo
+ *     arma el JS del cliente). Ahora se construye la URL DIRECTA desde el
+ *     tmdbId (1 peticion, sin busqueda ni pagina de serie); scrapeEpisodeLink
+ *     queda como respaldo y aprende el patron tmdb-{id}-s{s}-e{e}.
+ *
  * Cambios v3.0-NUVIOTV (2026-12) - rediseño del sitio y nuevo gate de Vimeos:
  *  1) NUEVO SITIO cinecalidad.org (React SPA + FastAPI wp-api/v1, catálogo más
  *     actualizado; .am sigue vivo pero ya no recibe estrenos). Peliculas:
@@ -57,7 +79,7 @@ var ORG_API = ORG_SITE + "/wp-api/v1";
 var USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
 var NETWORK_TIMEOUT = 2800;
 
-var LOG_TAG = "[CineCalidad][v3.0]";
+var LOG_TAG = "[CineCalidad][v3.1]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -832,39 +854,59 @@ function orgMovieStreams(titles, year) {
     });
 }
 
+// Busca el post del episodio en episodes/list. postsPerPage=100 alcanza para
+// una temporada entera en 1 pagina (HAR 22-12: 17 eps, last_page=1); si el
+// sitio parte la lista, se itera hasta 3 paginas. Match por episode_number
+// (campo de la API) porque el orden NO es secuencial (Garfield S1: E1 va
+// despues de E17); el slug es respaldo. NUNCA por posicion: posts[e-1] tomaba
+// el post de E3 para un pedido de E1.
+function orgFindEpisodePost(showId, seasonNum, episodeNum, page) {
+    var pg = page || 1;
+    var url = ORG_API + "/single/episodes/list?_id=" + showId + "&season=" + seasonNum + "&page=" + pg + "&postsPerPage=100";
+    return orgGetJson(url).then(function(json) {
+        var data = (json && json.data) || {};
+        var posts = data.posts || [];
+        var target = null;
+        for (var i = 0; i < posts.length; i++) {
+            var p = posts[i];
+            if (p && parseInt(p.season_number, 10) === seasonNum && parseInt(p.episode_number, 10) === episodeNum) {
+                target = p;
+                break;
+            }
+        }
+        if (!target) {
+            for (var j = 0; j < posts.length; j++) {
+                var m = String(posts[j].slug || "").match(/episodio-(\d+)(?:-\d+)?$/);
+                if (m && parseInt(m[1], 10) === episodeNum) { target = posts[j]; break; }
+            }
+        }
+        if (target && target._id) return target;
+        var pag = data.pagination || {};
+        if (pg < (parseInt(pag.last_page, 10) || 1) && pg < 3) {
+            return orgFindEpisodePost(showId, seasonNum, episodeNum, pg + 1);
+        }
+        return null;
+    });
+}
+
 function orgEpisodeStreams(titles, year, seasonNum, episodeNum) {
     return orgFindPost(titles, year, "tvshows").then(function(post) {
         if (!post || !post._id) {
             logDiag("org: sin post de serie");
             return [];
         }
-        return orgGetJson(ORG_API + "/single/episodes/list?_id=" + post._id + "&season=" + seasonNum + "&page=1").then(function(json) {
-            var data = (json && json.data) || {};
-            var posts = data.posts || [];
-            var target = null;
-            for (var i = 0; i < posts.length; i++) {
-                var slug = posts[i].slug || "";
-                var m = slug.match(/episodio-(\d+)(?:-\d+)?$/);
-                if (m && parseInt(m[1], 10) === episodeNum) { target = posts[i]; break; }
-            }
-            if (!target && posts[episodeNum - 1]) target = posts[episodeNum - 1];
+        return orgFindEpisodePost(post._id, seasonNum, episodeNum, 1).then(function(target) {
             if (!target || !target._id) {
-                logDiag("org: episodio " + seasonNum + "x" + episodeNum + " no encontrado (" + posts.length + " eps)");
+                logDiag("org: episodio " + seasonNum + "x" + episodeNum + " no encontrado");
                 return [];
             }
-            return orgGetJson(ORG_API + "/player?postId=" + target._id + "&demo=0&s=" + seasonNum + "&d=1&parentType=tvshows").then(function(json2) {
-                var data2 = (json2 && json2.data) || [];
-                var embeds = [];
-                if (data2 && data2.embeds) {
-                    embeds = data2.embeds;
-                } else if (data2 && data2.length) {
-                    // Esquema antiguo: lista de descargas hackstore -> no reproducibles
-                    for (var j = 0; j < data2.length; j++) {
-                        if (data2[j] && data2[j].url && String(data2[j].url).indexOf("hackstore=") === -1) {
-                            embeds.push(data2[j]);
-                        }
-                    }
-                }
+            logDiag("org episodio OK: " + target._id + " (" + (target.slug || "?") + ")");
+            // HAR 22-12: el player de episodios SIN s NI d devuelve data.embeds
+            // (vimeos + videoapp). Con d=1 responde SOLO descargas cifradas
+            // (?hackstore=) y por eso salian "0 embeds online".
+            return orgGetJson(ORG_API + "/player?postId=" + target._id + "&demo=0&parentType=tvshows").then(function(json2) {
+                var data2 = (json2 && json2.data) || {};
+                var embeds = data2.embeds || [];
                 logDiag("org ep player: " + embeds.length + " embeds online");
                 return orgCollectStreams(embeds, ORG_SITE + "/");
             });
@@ -885,6 +927,15 @@ function scrapeEpisodeLink(pageHtml, s, e) {
 
     while ((em = epRegex.exec(pageHtml)) !== null) {
         var href = em[1].replace(/&amp;/g, "&");
+
+        // Patron nuevo (2026-12): /ver-el-episodio/tmdb-{id}-s{s}-e{e}/
+        var mNew = href.match(/tmdb-\d+-s(\d+)-e(\d+)/i);
+        if (mNew) {
+            if (parseInt(mNew[1], 10) === s && parseInt(mNew[2], 10) === e) return href;
+            continue;
+        }
+
+        // Patron clasico: {slug}-{s}x{e}/
         var numMatch = href.match(/-(\d+)x(\d+)(?:-\d+)?\/?$/);
         if (!numMatch) continue;
         if (parseInt(numMatch[1], 10) !== s || parseInt(numMatch[2], 10) !== e) continue;
@@ -896,6 +947,26 @@ function scrapeEpisodeLink(pageHtml, s, e) {
         if (!loose) loose = href;
     }
     return loose;
+}
+
+// URL de episodio DIRECTA desde el tmdbId (patron .am desde la migracion
+// 2026-12, HAR 22-38-54): /ver-el-episodio/tmdb-{id}-s{s}-e{e}/. Sin busqueda
+// ni pagina de serie: 1 peticion. Devuelve null si la pagina no existe o no
+// trae player dooplay (playeroptionsul), para que el llamador caiga al flujo
+// de busqueda.
+function amEpisodePageDirect(tmdbId, s, e) {
+    var url = BASE_URL + "/ver-el-episodio/tmdb-" + tmdbId + "-s" + s + "-e" + e + "/";
+    return fetchWithTimeout(url, { headers: DEFAULT_HEADERS }, 2800)
+        .then(function(res) {
+            if (!res || !res.ok) return null;
+            return textWithTimeout(res, 2800);
+        })
+        .then(function(html) {
+            if (!html || html.indexOf("playeroptionsul") === -1) return null;
+            logDiag("am episodio directo OK: tmdb-" + tmdbId + "-s" + s + "-e" + e);
+            return { html: html, referer: url };
+        })
+        .catch(function() { return null; });
 }
 
 function extractStreamsFromPage(pageHtml, refererUrl, allowTorrents) {
@@ -1007,8 +1078,20 @@ function resolveTorrentMagnet(tItem, refererUrl) {
     .catch(function() { return null; });
 }
 
-// Búsqueda HTML en .am + resolución de la página objetivo (película o serie)
-function amFindPage(titles, year, isTv, seasonNum, episodeNum) {
+// Busqueda HTML en .am + resolución de la página objetivo (película o serie).
+// Series: primero URL directa tmdb-{id}-s{s}-e{e} (1 peticion, sin busqueda);
+// si no existe, el flujo clasico de busqueda + scrape del enlace de episodio.
+function amFindPage(titles, year, isTv, seasonNum, episodeNum, tmdbId) {
+    if (isTv && tmdbId) {
+        return amEpisodePageDirect(tmdbId, seasonNum, episodeNum).then(function(direct) {
+            if (direct) return direct;
+            return amFindPageSearch(titles, year, isTv, seasonNum, episodeNum);
+        });
+    }
+    return amFindPageSearch(titles, year, isTv, seasonNum, episodeNum);
+}
+
+function amFindPageSearch(titles, year, isTv, seasonNum, episodeNum) {
     var searchQuery = cleanTitle(titles[0]);
     var searchUrl = BASE_URL + "/?s=" + encodeURIComponent(searchQuery);
 
@@ -1192,8 +1275,8 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
             }
 
             // ---------- SERIES ----------
-            // 1) .am: página de serie -> episodio -> embeds vimeos
-            return amFindPage(titles, year, true, s, e)
+            // 1) .am: episodio directo tmdb-{id}-s{s}-e{e} (o busqueda clasica)
+            return amFindPage(titles, year, true, s, e, tmdbId)
                 .then(function(page) {
                     if (page && page.html) {
                         return extractStreamsFromPage(page.html, page.referer, false)
