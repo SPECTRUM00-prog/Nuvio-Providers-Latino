@@ -1,7 +1,23 @@
 /**
- * Provider: LaMovie (Películas en Español Latino y Dual)
+ * Provider: LaMovie (Películas y SERIES en Español Latino y Dual)
  * Motor: FastApi v1 (lamovie.org) + Multi-Resolver (Vimeos con gate pg_challenge, StreamWish, Filemoon)
  * Reglas Hermes: ES5 estricto, 100% Promesas, Zero-Dependencies, Fast Timeout (<= 2800ms)
+ *
+ * Cambios v2.5 (2026-12-23) - SERIES (HARs lamovie.org del 22-12, Garfield 2026):
+ *  1) SOPORTE TV: lamovie.org ya sirve series con el MISMO protocolo wp-api/v1
+ *     que las peliculas (HAR 22-41-34): /search?postType=any&q={titulo} trae
+ *     posts de type "tvshows" (_id 107696 para Garfield) ->
+ *     /single/episodes/list?_id={show}&season={s}&page=1&postsPerPage=100
+ *     (posts con season_number/episode_number; con 15 por pagina la temporada
+ *     se parte en 2 paginas) -> /player?postId={ep}&demo=0 -> data.embeds[]
+ *     con vimeos (embed-{code}.html?tt= firmado) + videoapp.zip/e/tv/{tmdb}/{s}/{e}.
+ *  2) MATCH por episode_number (campo de la API) + slug como respaldo, NUNCA
+ *     por posicion; si last_page>1 se itera hasta 3 paginas.
+ *  3) La resolucion de embeds (dos fases, dedupe por codigo vimeos, health-check
+ *     X-XVS-Playback) es IDENTICA a la de peliculas: extraida a
+ *     lmResolveEmbedList() y compartida por ambas rutas.
+ *  4) TMDB endpoint tv/{id} (name/original_name/first_air_date) para TV;
+ *     movie/{id} intacto para peliculas.
  *
  * Cambios v2.4-NUVIOTV (2026-12) - FIX del gate pg_challenge de vimeos.net:
  *  1) CAUSA RAIZ: desde 2026-12 vimeos.net ya NO entrega el player con un GET;
@@ -41,7 +57,7 @@ var DEFAULT_HEADERS = {
     "Referer": BASE_URL + "/"
 };
 
-var LOG_TAG = "[LaMovie][v2.4]";
+var LOG_TAG = "[LaMovie][v2.5]";
 
 // ==========================================
 // 1. HELPERS DE RED & STRINGS (HERMES / QUICKJS SAFE)
@@ -590,14 +606,213 @@ function dispatchResolver(rawUrl, refererUrl) {
 // 5. FUNCIÓN PRINCIPAL DE NUVIO (getStreams)
 // ==========================================
 
-function getStreamsInner(tmdbId, mediaType) {
-    var isMovie = mediaType === "movie";
-    if (!isMovie) {
-        logDiag("tipo no soportado por lamovie (solo peliculas)");
+// ==========================================
+// 6. SERIES (wp-api v1, HAR 22-12: Garfield 2026 -> _id 107696)
+// ==========================================
+
+// search?postType=any trae peliculas Y series; se filtra type "tvshows".
+function lmFindShow(titles, year) {
+    var q = cleanTitle(titles[0] || "");
+    if (!q) return Promise.resolve(null);
+    var url = API_BASE + "/search?postType=any&q=" + encodeURIComponent(q.substring(0, 20)) + "&postsPerPage=20";
+    return fetchWithTimeout(url, { headers: DEFAULT_HEADERS }, 2800)
+        .then(function(res) {
+            if (!res || !res.ok) return null;
+            return jsonWithTimeout(res, 3000);
+        })
+        .then(function(json) {
+            var posts = (json && json.data && json.data.posts) || [];
+            var best = null, bestScore = 0;
+            for (var i = 0; i < posts.length; i++) {
+                var post = posts[i];
+                if (post.type && post.type !== "tvshows") continue;
+                var sc = scoreCandidate(post.title, titles, year);
+                if (sc > bestScore) { bestScore = sc; best = post; }
+            }
+            if (best && bestScore >= 35) {
+                logDiag("tv serie: '" + best.title + "' (score " + bestScore + ")");
+                return best;
+            }
+            logDiag("tv: sin serie con score >= 35 (" + posts.length + " posts)");
+            return null;
+        })
+        .catch(function() { return null; });
+}
+
+// episodes/list: postsPerPage=100 para no partir la temporada (HAR: 17 eps,
+// last_page=2 con 15/pagina); match por episode_number + season_number de la
+// API, slug como respaldo, iterando hasta 3 paginas si hiciera falta. El orden
+// NO se asume secuencial.
+function lmFindEpisodePost(showId, seasonNum, episodeNum, page) {
+    var pg = page || 1;
+    var url = API_BASE + "/single/episodes/list?_id=" + showId + "&season=" + seasonNum + "&page=" + pg + "&postsPerPage=100";
+    return fetchWithTimeout(url, { headers: DEFAULT_HEADERS }, 2800)
+        .then(function(res) {
+            if (!res || !res.ok) return null;
+            return jsonWithTimeout(res, 3000);
+        })
+        .then(function(json) {
+            var data = (json && json.data) || {};
+            var posts = data.posts || [];
+            var target = null;
+            for (var i = 0; i < posts.length; i++) {
+                var p = posts[i];
+                if (p && parseInt(p.season_number, 10) === seasonNum && parseInt(p.episode_number, 10) === episodeNum) {
+                    target = p;
+                    break;
+                }
+            }
+            if (!target) {
+                for (var j = 0; j < posts.length; j++) {
+                    var m = String(posts[j].slug || "").match(/episodio-(\d+)(?:-\d+)?$/);
+                    if (m && parseInt(m[1], 10) === episodeNum) { target = posts[j]; break; }
+                }
+            }
+            if (target && target._id) return target;
+            var pag = data.pagination || {};
+            if (pg < (parseInt(pag.last_page, 10) || 1) && pg < 3) {
+                return lmFindEpisodePost(showId, seasonNum, episodeNum, pg + 1);
+            }
+            return null;
+        })
+        .catch(function() { return null; });
+}
+
+function lmTvStreams(titles, year, seasonNum, episodeNum) {
+    return lmFindShow(titles, year).then(function(show) {
+        if (!show || !show._id) {
+            logDiag("tv: serie no encontrada en lamovie");
+            return [];
+        }
+        return lmFindEpisodePost(show._id, seasonNum, episodeNum, 1).then(function(target) {
+            if (!target || !target._id) {
+                logDiag("tv: episodio " + seasonNum + "x" + episodeNum + " no encontrado");
+                return [];
+            }
+            logDiag("tv episodio OK: " + target._id + " (" + (target.slug || "?") + ")");
+            return fetchWithTimeout(API_BASE + "/player?postId=" + target._id + "&demo=0", { headers: DEFAULT_HEADERS }, 2800)
+                .then(function(r) { return r ? jsonWithTimeout(r, 3000) : null; })
+                .then(function(playerJson) {
+                    var embeds = (playerJson && playerJson.data && playerJson.data.embeds) || [];
+                    logDiag("tv ep player: " + embeds.length + " embeds");
+                    return lmResolveEmbedList(embeds, "tv");
+                });
+        });
+    });
+}
+
+// Resolucion de una lista de embeds del player (peliculas Y series): dos fases
+// con dedupe por codigo vimeos (embeds directos primero; videoapp.zip solo si
+// su codigo no quedo resuelto), igual que v2.4.
+function lmResolveEmbedList(embeds, tag) {
+    if (!embeds || embeds.length === 0) {
+        logDiag(tag + ": player sin embeds");
         return Promise.resolve([]);
     }
 
-    var tmdbUrl = "https://api.themoviedb.org/3/movie/" + tmdbId + "?api_key=" + TMDB_API_KEY + "&language=es-MX&append_to_response=alternative_titles";
+    var tasks = [];
+    for (var ei = 0; ei < embeds.length; ei++) {
+        var it = embeds[ei];
+        if (it && it.url) {
+            tasks.push({ url: it.url, lang: it.lang || "Latino" });
+        }
+    }
+    var referer = BASE_URL + "/";
+
+    var seenCodes = [];
+    var direct = [];
+    var wrapped = [];
+    for (var t2 = 0; t2 < tasks.length; t2++) {
+        var tk = tasks[t2];
+        if (String(tk.url).toLowerCase().indexOf("videoapp.zip") !== -1) {
+            wrapped.push(tk);
+        } else {
+            var c0 = vimeosCodeOf(tk.url);
+            if (c0) {
+                if (seenCodes.indexOf(c0) !== -1) {
+                    logDiag("embed duplicado (" + c0 + "), se omite");
+                    continue;
+                }
+                seenCodes.push(c0);
+            }
+            direct.push(tk);
+        }
+    }
+
+    var phase1 = [];
+    for (var d2 = 0; d2 < direct.length; d2++) {
+        (function(task) {
+            phase1.push(
+                dispatchResolver(task.url, referer).then(function(stream) {
+                    return { stream: stream, lang: task.lang };
+                })
+            );
+        })(direct[d2]);
+    }
+
+    return Promise.all(phase1).then(function(results) {
+        for (var r2 = 0; r2 < results.length; r2++) {
+            if (results[r2] && results[r2].stream && results[r2].stream.url) {
+                var k = streamKey(results[r2].stream);
+                if (k && k.indexOf("v:") === 0 && seenCodes.indexOf(k.substring(2)) === -1) {
+                    seenCodes.push(k.substring(2));
+                }
+            }
+        }
+
+        var chain = Promise.resolve(results);
+        for (var w2 = 0; w2 < wrapped.length; w2++) {
+            (function(task) {
+                chain = chain.then(function(acc) {
+                    return dispatchResolver(task.url, referer).then(function(stream) {
+                        if (stream && stream.url) {
+                            var k2 = streamKey(stream);
+                            var c2 = (k2 && k2.indexOf("v:") === 0) ? k2.substring(2) : "";
+                            if (c2 && seenCodes.indexOf(c2) !== -1) {
+                                logDiag("videoapp repite el embed " + c2 + ", se omite");
+                                return acc;
+                            }
+                            if (c2) seenCodes.push(c2);
+                            acc.push({ stream: stream, lang: task.lang });
+                        }
+                        return acc;
+                    });
+                });
+            })(wrapped[w2]);
+        }
+        return chain;
+    }).then(function(results) {
+        var valid = [];
+        var seen = [];
+        for (var v = 0; v < results.length; v++) {
+            var st = results[v] && results[v].stream;
+            var lang = results[v] ? results[v].lang : "Latino";
+            if (st && st.url && seen.indexOf(st.url) === -1) {
+                seen.push(st.url);
+                logDiag(tag + " resolver -> OK " + st.quality + " (" + lang + " · " + st.server + ")");
+                valid.push({
+                    name: "LaMovie",
+                    title: st.quality + " · " + lang + " · " + st.server,
+                    quality: st.quality,
+                    url: st.url,
+                    headers: st.headers || {
+                        "User-Agent": USER_AGENT,
+                        "Referer": BASE_URL + "/"
+                    },
+                    uncertain: st.uncertain
+                });
+            }
+        }
+        logDiag(tag + " total " + valid.length + " streams de " + embeds.length + " embeds (" + Math.round(tvElapsed()) + "ms)");
+        return valid;
+    });
+}
+
+function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
+    var isTv = mediaType === "tv" || mediaType === "series";
+    var s = parseInt(seasonNum || 1, 10);
+    var e = parseInt(episodeNum || 1, 10);
+    var tmdbUrl = "https://api.themoviedb.org/3/" + (isTv ? "tv" : "movie") + "/" + tmdbId + "?api_key=" + TMDB_API_KEY + "&language=es-MX&append_to_response=alternative_titles";
 
     return fetchWithTimeout(tmdbUrl, {}, 2500)
         .then(function(res) {
@@ -606,11 +821,11 @@ function getStreamsInner(tmdbId, mediaType) {
         })
         .then(function(meta) {
             if (!meta) throw new Error("TMDB JSON vacio");
-            var title = meta.title || meta.original_title || "";
-            var origTitle = meta.original_title || "";
-            var year = (meta.release_date || "").substring(0, 4);
+            var title = isTv ? (meta.name || meta.original_name || "") : (meta.title || meta.original_title || "");
+            var origTitle = isTv ? (meta.original_name || "") : (meta.original_title || "");
+            var year = ((isTv ? meta.first_air_date : meta.release_date) || "").substring(0, 4);
 
-            logDiag("TMDB ok: '" + (title || "?") + "' (" + year + ") movie timer=" + HAS_TIMER);
+            logDiag("TMDB ok: '" + (title || "?") + "' (" + year + ") " + (isTv ? "S" + s + "E" + e : "movie") + " timer=" + HAS_TIMER);
 
             var titles = [];
             if (title) titles.push(title);
@@ -623,6 +838,12 @@ function getStreamsInner(tmdbId, mediaType) {
                 }
             }
 
+            // ---------- SERIES (v2.5) ----------
+            if (isTv) {
+                return lmTvStreams(titles, year, s, e);
+            }
+
+            // ---------- PELICULAS (flujo v2.4 intacto) ----------
             var searchQuery = cleanTitle(title || origTitle);
             var searchUrl = API_BASE + "/search?q=" + encodeURIComponent(searchQuery);
 
@@ -662,110 +883,7 @@ function getStreamsInner(tmdbId, mediaType) {
                         .then(function(r) { return r ? jsonWithTimeout(r, 3000) : null; })
                         .then(function(playerJson) {
                             var embeds = (playerJson && playerJson.data && playerJson.data.embeds) || [];
-                            if (embeds.length === 0) {
-                                logDiag("player sin embeds");
-                                return [];
-                            }
-                            logDiag("embeds: " + embeds.length);
-
-                            var tasks = [];
-                            for (var ei = 0; ei < embeds.length; ei++) {
-                                var it = embeds[ei];
-                                if (it && it.url) {
-                                    tasks.push({ url: it.url, lang: it.lang || "Latino" });
-                                }
-                            }
-                            var referer = BASE_URL + "/";
-
-                            // Dos fases: embeds directos primero; videoapp.zip solo si
-                            // su código vimeos no quedó ya resuelto (dedupe por código).
-                            var seenCodes = [];
-                            var direct = [];
-                            var wrapped = [];
-                            for (var t2 = 0; t2 < tasks.length; t2++) {
-                                var tk = tasks[t2];
-                                if (String(tk.url).toLowerCase().indexOf("videoapp.zip") !== -1) {
-                                    wrapped.push(tk);
-                                } else {
-                                    var c0 = vimeosCodeOf(tk.url);
-                                    if (c0) {
-                                        if (seenCodes.indexOf(c0) !== -1) {
-                                            logDiag("embed duplicado (" + c0 + "), se omite");
-                                            continue;
-                                        }
-                                        seenCodes.push(c0);
-                                    }
-                                    direct.push(tk);
-                                }
-                            }
-
-                            var phase1 = [];
-                            for (var d2 = 0; d2 < direct.length; d2++) {
-                                (function(task) {
-                                    phase1.push(
-                                        dispatchResolver(task.url, referer).then(function(stream) {
-                                            return { stream: stream, lang: task.lang };
-                                        })
-                                    );
-                                })(direct[d2]);
-                            }
-
-                            return Promise.all(phase1).then(function(results) {
-                                for (var r2 = 0; r2 < results.length; r2++) {
-                                    if (results[r2] && results[r2].stream && results[r2].stream.url) {
-                                        var k = streamKey(results[r2].stream);
-                                        if (k && k.indexOf("v:") === 0 && seenCodes.indexOf(k.substring(2)) === -1) {
-                                            seenCodes.push(k.substring(2));
-                                        }
-                                    }
-                                }
-
-                                var chain = Promise.resolve(results);
-                                for (var w2 = 0; w2 < wrapped.length; w2++) {
-                                    (function(task) {
-                                        chain = chain.then(function(acc) {
-                                            return dispatchResolver(task.url, referer).then(function(stream) {
-                                                if (stream && stream.url) {
-                                                    var k2 = streamKey(stream);
-                                                    var c2 = (k2 && k2.indexOf("v:") === 0) ? k2.substring(2) : "";
-                                                    if (c2 && seenCodes.indexOf(c2) !== -1) {
-                                                        logDiag("videoapp repite el embed " + c2 + ", se omite");
-                                                        return acc;
-                                                    }
-                                                    if (c2) seenCodes.push(c2);
-                                                    acc.push({ stream: stream, lang: task.lang });
-                                                }
-                                                return acc;
-                                            });
-                                        });
-                                    })(wrapped[w2]);
-                                }
-                                return chain;
-                            }).then(function(results) {
-                                var valid = [];
-                                var seen = [];
-                                for (var v = 0; v < results.length; v++) {
-                                    var st = results[v] && results[v].stream;
-                                    var lang = results[v] ? results[v].lang : "Latino";
-                                    if (st && st.url && seen.indexOf(st.url) === -1) {
-                                        seen.push(st.url);
-                                        logDiag("resolver -> OK " + st.quality + " (" + lang + " · " + st.server + ")");
-                                        valid.push({
-                                            name: "LaMovie",
-                                            title: st.quality + " · " + lang + " · " + st.server,
-                                            quality: st.quality,
-                                            url: st.url,
-                                            headers: st.headers || {
-                                                "User-Agent": USER_AGENT,
-                                                "Referer": BASE_URL + "/"
-                                            },
-                                            uncertain: st.uncertain
-                                        });
-                                    }
-                                }
-                                logDiag("total " + valid.length + " streams de " + embeds.length + " embeds (" + Math.round(tvElapsed()) + "ms)");
-                                return valid;
-                            });
+                            return lmResolveEmbedList(embeds, "movie");
                         });
                 });
         })
@@ -781,7 +899,7 @@ function getStreams(tmdbId, mediaType, seasonNum, episodeNum) {
         START_TS = tvNow();
         logDiag("getStreams tmdbId=" + tmdbId + " type=" + mediaType + " s=" + seasonNum + " e=" + episodeNum);
         if (!tmdbId) return Promise.resolve([]);
-        return getStreamsInner(tmdbId, mediaType);
+        return getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum);
     } catch (eSync) {
         return Promise.resolve([]);
     }
