@@ -5,6 +5,42 @@
  * Resolvers: KeKi (HLS Directo), Flix (GoodStream POST /dl), Magi (Filemoon), Directo (mp4)
  * Motor: 100% Cadenas de Promesas (Compatible con Hermes / Android TV / FireTV / Desktop)
  *
+ * Cambios v2.0-NUVIOTV (2026-12-25) - HARs del 25-12 (pelisgo.online nuevo + filemoon/
+ * playmogo/okru). El sitio se rehizo (Next.js Turbopack) y la v1.3 moria en /search
+ * con 403 y ademas la ruta de pagina ya no sirve. Evidencia del HAR:
+ *  1) PAGINA SIN ENLACES EMBEBIDOS: /movies/barbie-fairytopia (80KB de RSC, HAR
+ *     01-03-45) NO trae "links":[...] ni embeds. La ruta principal de v1.2 quedo
+ *     muerta. El id interno viaja como props del player: {"id":"cmy2n4q410crooxi-
+ *     fckgsiy9o","type":"movie"} y {"contentId":"...","type":"movie"}; la API de
+ *     comentarios usa movieId=cmy2... Nueva extractContentId() con esas formas +
+ *     movieId/episodeId legacy + barrido de /api/movies|series/{id}/stream.
+ *  2) STREAM API CONFIRMADA (HAR 01-04-18 / 01-05-57):
+ *     GET /api/movies/{id}/stream  (x-session-id + Referer de la pagina)
+ *     -> {"links":[{name,url,server,language,quality,fallbackUrl,hasPreRoll...}]}
+ *     - KeKi/Lulustream: m3u8 DIRECTO en cdn-tnmr.org (Referer/Origin
+ *       https://pelisgo.online/, sin cookies). Resuelto por la ruta .m3u8 directa.
+ *     - Doo (playmogo.com): flujo DooD completo implementado (resolveDood):
+ *       /e/{code} trae INLINE $.get('/pass_md5/{hash}/{code}') -> GET pass_md5
+ *       (Referer embed) -> base mp4 terminada en "~" -> +10 chars random +
+ *       ?token={code}&expiry=ms (Referer embed). Verificado EN VIVO 25-12:
+ *       HTTP 206 video/mp4.
+ *     - Okru (ok.ru/videoembed): data-options trae JSON "videos":[{name,url}] y
+ *       esas urls son MP4 PROGRESIVOS directos (verificado EN VIVO 25-12: 200
+ *       video/mp4 1.3GB). resolveOkru elige full>hd>sd con mapa de calidad.
+ *     - PeeStream: la pagina del HAR es "This video is being prepared" (meta
+ *       refresh 20s, sin playback capturado) -> barrido generico.
+ *     - Filemoon: frontend nuevo "Byse" con challenge/attest ES256 (firma EC
+ *       P-256), PoW sha256 y playback AES-256-GCM cifrado (HAR 01-04-58) -> NO
+ *       resoluble en ES5 sin WebCrypto. Se conserva el barrido simple y se loguea.
+ *  3) API COMO RUTA PRINCIPAL: sesion POST /api/session/sync -> sid -> header
+ *     x-session-id (sin cambios vs v1.3, reconfirmado en el HAR) + variantes
+ *     /api/series/episode/{id}/stream y /api/series/{id}/stream en TV.
+ *  4) RESPALDO DE SLUG DIRECTO: si /search esta en pausa por WAF pero las paginas
+ *     no, se prueba /movies|/series/{titulo-slugificado} (el sitio slugifica el
+ *     titulo es-MX: "Barbie Fairytopia" -> barbie-fairytopia).
+ *  5) probeM3u8Quality respeta la calidad de la API como respaldo (antes
+ *     aplastaba a 720p cuando el master no traia STREAM-INF).
+ *
  * Cambios v1.3-NUVIOTV (2026-11) - se descifra el 403 {"error":"Sesion no valida o
  * expirada"} de la API interna (no era Cloudflare: era sesion de la app). Auditoria
  * de los chunks JS del propio sitio (modulo webpack 98641): el frontend llama a
@@ -101,7 +137,7 @@ var PAGE_COOKIES = "";
 var SESSION_TOKEN = "";
 var SESSION_EXPIRES = 0;
 
-var LOG_TAG = "[PelisGO][v1.3]";
+var LOG_TAG = "[PelisGO][v2.0]";
 
 function tvNow() {
     try { return Date.now(); } catch (e2) { return 0; }
@@ -360,6 +396,11 @@ function normalizeApiLinks(json) {
         }
         if (u && typeof u === "string" && u.indexOf("http") === 0) {
             out.push({ url: u, quality: q, language: lang, server: srv });
+            // v2.0: fallbackUrl del server (KeKi->luplaylu) como enlace extra
+            var fb = it.fallbackUrl || it.fallback;
+            if (fb && typeof fb === "string" && fb.indexOf("http") === 0 && fb !== u) {
+                out.push({ url: fb, quality: q, language: lang, server: srv + " FB" });
+            }
         }
     }
     return out;
@@ -463,8 +504,10 @@ function unpackJS(packed) {
 // 3. DETECCIÓN DINÁMICA DE CALIDAD REAL
 // ==========================================
 
-function probeM3u8Quality(m3u8Url, headers) {
-    if (!m3u8Url || m3u8Url.indexOf(".m3u8") === -1) return Promise.resolve("720p");
+// v2.0: fallbackQuality = calidad que trae la API de pelisgo ("1080p"), usada
+// cuando el master no trae STREAM-INF o el probe no se puede correr.
+function probeM3u8Quality(m3u8Url, headers, fallbackQuality) {
+    if (!m3u8Url || m3u8Url.indexOf(".m3u8") === -1) return Promise.resolve(fallbackQuality || "720p");
 
     if (!HAS_TIMER && tvRemaining() < 25000) {
         // NuvioTV: el probe corre SIN cancelacion JS (no hay timer) y OkHttp tarda
@@ -487,7 +530,7 @@ function probeM3u8Quality(m3u8Url, headers) {
         if (!text || text.indexOf("#EXT-X-STREAM-INF") === -1) {
             if (/1080/i.test(m3u8Url)) return "1080p";
             if (/720/i.test(m3u8Url)) return "720p";
-            return "720p";
+            return fallbackQuality || "720p";
         }
 
         var maxH = 0;
@@ -502,10 +545,10 @@ function probeM3u8Quality(m3u8Url, headers) {
         if (maxH >= 1080) return "1080p";
         if (maxH >= 720) return "720p";
         if (maxH >= 480) return "480p";
-        return "720p";
+        return fallbackQuality || "720p";
     })
     .catch(function() {
-        return "720p";
+        return fallbackQuality || "720p";
     });
 }
 
@@ -521,6 +564,7 @@ function flattenEscapedHtml(html) {
     return String(html)
         .replace(/\\u002f/gi, "/")
         .replace(/\\u0022/gi, "\"")
+        .replace(/\\u0026/gi, "&")
         .replace(/\\\//g, "/")
         .replace(/\\"/g, "\"");
 }
@@ -629,6 +673,55 @@ function extractLinksFromPageHtml(html) {
 }
 
 // ==========================================
+// 3c. EXTRACCION DEL ID INTERNO (v2.0 - HAR 25-12)
+// La pagina nueva no trae "links":[] en el HTML. El id interno (CUID
+// "cmy2...", c + 15-30 chars [0-9a-z]) viaja como:
+//   {"id":"cmy2...","type":"movie|episode|series"}   (props del player)
+//   {"contentId":"cmy2...","type":"movie"}            (props de comentarios)
+//   movieId=cmy2...                                   (query /api/comments)
+//   /api/movies|series[\episode]/{id}/stream          (rutas API en el HTML)
+// La clase no excluye letras (lección v1.3: [^"\s] truncaba IDs con 's').
+// ==========================================
+
+function extractContentId(html, kind) {
+    if (!html || html.length < 30) return "";
+    var flat = flattenEscapedHtml(String(html));
+    var IDRX = "c[0-9a-z]{15,30}";
+
+    // 1) props del player: "id":"cmy...","type":"movie|episode|series"
+    var propRx = new RegExp("[\"']id[\"']\\s*:\\s*[\"'](" + IDRX + ")[\"']\\s*,\\s*[\"']type[\"']\\s*:\\s*[\"'](movie|episode|series)[\"']", "gi");
+    var byKind = {};
+    var pm;
+    while ((pm = propRx.exec(flat)) !== null) {
+        if (!byKind[pm[2]]) byKind[pm[2]] = pm[1];
+    }
+
+    var out = "";
+    if (kind && byKind[kind]) out = byKind[kind];
+    if (!out && kind === "episode" && byKind["series"]) out = byKind["series"];
+    if (!out && byKind["movie"]) out = byKind["movie"];
+    if (!out && byKind["episode"]) out = byKind["episode"];
+
+    // 2) campos explicitos (contentId / movieId|episodeId JSON y query)
+    if (!out) {
+        var wantKey = (kind === "episode") ? "episodeId" : "movieId";
+        var m2 = flat.match(new RegExp("[\"']contentId[\"']\\s*:\\s*[\"'](" + IDRX + ")[\"']", "i"));
+        var m3 = flat.match(new RegExp("[\"']" + wantKey + "[\"']\\s*:\\s*[\"'](" + IDRX + ")[\"']", "i"));
+        var m3b = flat.match(new RegExp("[\"'](?:movieId|episodeId)[\"']\\s*:\\s*[\"'](" + IDRX + ")[\"']", "i"));
+        var m4 = flat.match(new RegExp("(?:movieId|episodeId|contentId)=(" + IDRX + ")", "i"));
+        out = (m2 && m2[1]) || (m3 && m3[1]) || (m3b && m3b[1]) || (m4 && m4[1]) || "";
+    }
+
+    // 3) barrido de rutas API con el id dentro
+    if (!out) {
+        var m5 = flat.match(new RegExp("/api/(?:movies|series(?:/episode)?)/(" + IDRX + ")/stream", "i"));
+        out = m5 ? m5[1] : "";
+    }
+
+    return out || "";
+}
+
+// ==========================================
 // 4. RESOLVERS DE STREAMING (PROMISES)
 // ==========================================
 
@@ -707,15 +800,200 @@ function resolveFilemoon(url) {
     .catch(function() { return null; });
 }
 
+// ==========================================
+// 4b. RESOLVERS NUEVOS v2.0 (HAR 25-12, verificados EN VIVO)
+// ==========================================
+
+// Walk ES5 seguro para buscar una clave anidada (findKeyDeep).
+function findKeyDeep(obj, key) {
+    if (!obj || typeof obj !== "object") return null;
+    if (obj[key] && typeof obj[key] === "object") return obj[key];
+    for (var k in obj) {
+        if (!obj.hasOwnProperty(k)) continue;
+        var v = obj[k];
+        if (v && typeof v === "object") {
+            var found = findKeyDeep(v, key);
+            if (found) return found;
+        }
+    }
+    return null;
+}
+
+function unescapeHtmlEntities(s) {
+    return String(s)
+        .replace(/&quot;/g, "\"")
+        .replace(/&#0?39;/g, "'")
+        .replace(/&lt;/g, "<")
+        .replace(/&gt;/g, ">")
+        .replace(/&amp;/g, "&");
+}
+
+function okruQuality(name) {
+    var n = String(name || "").toLowerCase();
+    if (n.indexOf("octa") !== -1) return "4K";
+    if (n.indexOf("quad") !== -1) return "1440p";
+    if (n.indexOf("full") !== -1) return "1080p";
+    if (n.indexOf("hd") !== -1) return "720p";
+    if (n.indexOf("sd") !== -1) return "480p";
+    if (n.indexOf("low") !== -1) return "360p";
+    return "480p";
+}
+
+// Doo (playmogo.com y mirrors DooD): la pagina /e/{code} trae INLINE la ruta
+// $.get('/pass_md5/{hash}/{code}',...). GET a pass_md5 (Referer embed) devuelve
+// la base del mp4 terminada en "~"; el player anexa 10 chars random y
+// ?token={code}&expiry=ms. Verificado en vivo 25-12: 206 video/mp4.
+function resolveDood(url, fallbackQuality) {
+    var embedUrl = url;
+    var host = embedUrl.match(/^https?:\/\/[^\/?#]+/i);
+    if (!host) return Promise.resolve(null);
+
+    return fetchWithTimeout(embedUrl, {
+        headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" },
+        redirect: "follow"
+    }, NETWORK_TIMEOUT)
+    .then(function(res) {
+        if (!res || !res.ok) return null;
+        captureCookies(res);
+        return textWithTimeout(res, 3500);
+    })
+    .then(function(html) {
+        if (!html) return null;
+        if (html.indexOf("File is no longer available") !== -1) return null;
+        var pm = html.match(/\/pass_md5\/[A-Za-z0-9_-]+\/([A-Za-z0-9]+)/i);
+        if (!pm) return null;
+        var pmUrl = host[0] + pm[0];
+        var token = pm[1];
+
+        return fetchWithTimeout(pmUrl, {
+            headers: { "User-Agent": USER_AGENT, "Referer": embedUrl }
+        }, NETWORK_TIMEOUT)
+        .then(function(r2) {
+            if (!r2 || !r2.ok) return null;
+            return textWithTimeout(r2, 2500);
+        })
+        .then(function(base) {
+            if (!base || base.indexOf("http") !== 0 || base.indexOf("RELOAD") !== -1) return null;
+            var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+            var rand = "";
+            for (var r = 0; r < 10; r++) rand += chars.charAt(Math.floor(Math.random() * chars.length));
+            var expiry = tvNow() + 6 * 60 * 60 * 1000;
+            var streamUrl = base + rand + "?token=" + token + "&expiry=" + expiry;
+            return {
+                url: streamUrl,
+                quality: fallbackQuality || "1080p",
+                server: "DooD",
+                headers: { "User-Agent": USER_AGENT, "Referer": embedUrl }
+            };
+        });
+    })
+    .catch(function() { return null; });
+}
+
+// Okru: data-options del embed trae JSON con "videos":[{name,url}] y esas urls
+// son MP4 PROGRESIVOS directos (verificado en vivo 25-12: 200 video/mp4).
+function resolveOkru(url, fallbackQuality) {
+    return fetchWithTimeout(url, {
+        headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" },
+        redirect: "follow"
+    }, NETWORK_TIMEOUT)
+    .then(function(res) {
+        if (!res || !res.ok) return null;
+        return textWithTimeout(res, 3500);
+    })
+    .then(function(html) {
+        if (!html) return null;
+        var attrMatch = html.match(/data-options="([^"]{100,})"/i);
+        if (!attrMatch) return null;
+        var jsonText = unescapeHtmlEntities(attrMatch[1]);
+
+        var videos = null;
+        try {
+            var opts = JSON.parse(jsonText);
+            videos = findKeyDeep(opts, "videos");
+        } catch (eParse) {}
+        if (!videos || typeof videos.length !== "number" || videos.length === 0) {
+            videos = [];
+            var vrx = /"name"\s*:\s*"([a-z0-9]+)"\s*,\s*"url"\s*:\s*"([^"]+)"/gi;
+            var vm;
+            while ((vm = vrx.exec(jsonText)) !== null) {
+                videos.push({ name: vm[1], url: vm[2] });
+            }
+        }
+
+        var prefer = ["octa", "quad", "full", "hd", "sd", "low", "lowest", "mobile"];
+        var best = null;
+        for (var p = 0; p < prefer.length && !best; p++) {
+            for (var v = 0; v < videos.length; v++) {
+                var it = videos[v];
+                var nm = String(it && it.name || "").toLowerCase();
+                var u2 = String(it && it.url || "");
+                if (nm.indexOf(prefer[p]) !== -1 && u2.indexOf("http") === 0) {
+                    best = it;
+                    break;
+                }
+            }
+        }
+        if (!best) return null;
+        return {
+            url: String(best.url),
+            quality: okruQuality(best.name) || fallbackQuality || "1080p",
+            server: "Okru",
+            headers: { "User-Agent": USER_AGENT, "Referer": "https://ok.ru/" }
+        };
+    })
+    .catch(function() { return null; });
+}
+
+// Respaldo generico (v2.0): barrido de m3u8/mp4 sobre la pagina del embed para
+// servers nuevos sin resolver dedicado (PeeStream "being prepared", luplaylu,
+// mirrors futuros).
+function resolveGenericEmbed(url, fallbackQuality, serverName) {
+    return fetchWithTimeout(url, {
+        headers: { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" },
+        redirect: "follow"
+    }, NETWORK_TIMEOUT)
+    .then(function(res) {
+        if (!res || !res.ok) return null;
+        return textWithTimeout(res, 3000);
+    })
+    .then(function(html) {
+        if (!html) return null;
+        var flat = flattenEscapedHtml(html);
+        var swept = sweepEmbedUrls(flat);
+        if (!swept || swept.length === 0) return null;
+        var first = swept[0];
+        var headers = { "User-Agent": USER_AGENT, "Referer": url };
+        if (first.url.indexOf(".m3u8") !== -1) {
+            return probeM3u8Quality(first.url, headers, fallbackQuality).then(function(q) {
+                return {
+                    url: first.url,
+                    quality: q || fallbackQuality || "720p",
+                    server: serverName || "Embed",
+                    headers: headers
+                };
+            });
+        }
+        return {
+            url: first.url,
+            quality: fallbackQuality || "1080p",
+            server: serverName || "Embed",
+            headers: headers
+        };
+    })
+    .catch(function() { return null; });
+}
+
 function dispatchLinkResolver(item) {
     if (!item || !item.url) return Promise.resolve(null);
     var u = item.url.toLowerCase();
     var sName = (item.server || item.name || "").toLowerCase();
 
-    // 1. KeKi: Stream directo .m3u8
+    // 1. KeKi: Stream directo .m3u8 (HAR 25-12: cdn-tnmr.org con
+    //    Referer/Origin https://pelisgo.online/)
     if (u.indexOf(".m3u8") !== -1) {
-        var headers = { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/" };
-        return probeM3u8Quality(item.url, headers).then(function(q) {
+        var headers = { "User-Agent": USER_AGENT, "Referer": BASE_URL + "/", "Origin": BASE_URL };
+        return probeM3u8Quality(item.url, headers, item.quality).then(function(q) {
             return {
                 url: item.url,
                 quality: q || item.quality || "1080p",
@@ -725,17 +1003,29 @@ function dispatchLinkResolver(item) {
         });
     }
 
-    // 2. Flix (GoodStream con POST)
+    // 2. DooD (playmogo y mirrors dood) - v2.0
+    if (u.indexOf("playmogo") !== -1 || u.indexOf("dood") !== -1 ||
+        u.indexOf("dsvplay") !== -1 || u.indexOf("doodcdn") !== -1) {
+        return resolveDood(item.url, item.quality);
+    }
+
+    // 3. Okru: mp4 progresivos desde data-options - v2.0
+    if (u.indexOf("ok.ru") !== -1 || u.indexOf("okcdn") !== -1 || sName.indexOf("okru") !== -1) {
+        return resolveOkru(item.url, item.quality);
+    }
+
+    // 4. Flix (GoodStream con POST) - legado
     if (sName.indexOf("flix") !== -1 || u.indexOf("goodstream") !== -1) {
         return resolveGoodStream(item.url);
     }
 
-    // 3. Magi (Filemoon)
-    if (sName.indexOf("magi") !== -1 || u.indexOf("filemoon") !== -1) {
+    // 5. Filemoon (Byse ES256+AES-GCM no resoluble; barrido simple por si el
+    //    embed aun sirve la pagina clasica con sources)
+    if (sName.indexOf("magi") !== -1 || u.indexOf("filemoon") !== -1 || u.indexOf("moonplayer") !== -1) {
         return resolveFilemoon(item.url);
     }
 
-    // 4. MP4 directo (enlaces embebidos en pagina, v1.2)
+    // 6. MP4 directo (enlaces embebidos en pagina, v1.2)
     if (/\.mp4(\?|$)/.test(u)) {
         return Promise.resolve({
             url: item.url,
@@ -745,7 +1035,8 @@ function dispatchLinkResolver(item) {
         });
     }
 
-    return Promise.resolve(null);
+    // 7. Resto (PeeStream, luplaylu, desconocidos): barrido generico - v2.0
+    return resolveGenericEmbed(item.url, item.quality, (item.server || item.name || "Embed"));
 }
 
 // ==========================================
@@ -865,42 +1156,74 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
         }
 
         return searchMultiQuery(searchQueries, isTv).then(function(slugs) {
-            if (!slugs || slugs.length === 0) {
-                logDiag("busqueda sin resultados (" + Math.round(tvElapsed()) + "ms)");
-                return [];
-            }
-
             var scoredCandidates = [];
-            for (var u = 0; u < slugs.length; u++) {
-                var sc = scoreCandidate(slugs[u], media.titles, media.year);
-                if (sc >= 35) {
-                    scoredCandidates.push({ slug: slugs[u], score: sc });
+            if (slugs && slugs.length > 0) {
+                for (var u = 0; u < slugs.length; u++) {
+                    var sc = scoreCandidate(slugs[u], media.titles, media.year);
+                    if (sc >= 35) {
+                        scoredCandidates.push({ slug: slugs[u], score: sc });
+                    }
                 }
-            }
-
-            if (scoredCandidates.length === 0) {
-                logDiag("sin candidatos validos tras scoring");
-                return [];
+            } else {
+                logDiag("busqueda sin resultados (" + Math.round(tvElapsed()) + "ms); probando slug directo");
             }
 
             scoredCandidates.sort(function(a, b) { return b.score - a.score; });
-            logDiag("busqueda: " + slugs.length + " slugs, " + scoredCandidates.length + " validos (" + Math.round(tvElapsed()) + "ms)");
+            logDiag("candidatos de busqueda validos: " + scoredCandidates.length + " (" + Math.round(tvElapsed()) + "ms)");
+
+            // v2.0 - RESPALDO DE SLUG DIRECTO: el sitio slugifica el titulo es-MX
+            // ("Barbie Fairytopia" -> barbie-fairytopia). Si /search esta en
+            // pausa por WAF pero las paginas no, esto salva la llamada.
+            var guessBase = (media.title || (media.titles && media.titles[0]) || "");
+            var guessSlug = guessBase ? cleanTitle(guessBase).replace(/\s+/g, "-") : "";
+            if (guessSlug && guessSlug.length >= 4) {
+                var dupGuess = false;
+                for (var g2 = 0; g2 < scoredCandidates.length; g2++) {
+                    if (scoredCandidates[g2].slug === guessSlug) { dupGuess = true; break; }
+                }
+                if (!dupGuess) {
+                    scoredCandidates.push({ slug: guessSlug, score: 1 });
+                    logDiag("respaldo slug directo: " + guessSlug);
+                }
+            }
 
             function tryCandidates(cIdx) {
                 if (cIdx >= scoredCandidates.length) return Promise.resolve([]);
                 var currentSlug = scoredCandidates[cIdx].slug;
                 logDiag("candidato " + (cIdx + 1) + "/" + scoredCandidates.length + ": " + currentSlug + " (" + Math.round(tvElapsed()) + "ms)");
 
-                var pageUrl = isTv ?
-                    (BASE_URL + "/series/" + currentSlug + "/temporada/" + s + "/episodio/" + e) :
-                    (BASE_URL + "/movies/" + currentSlug);
+                // v2.0 - URLs de pagina candidatos. En TV la ruta de episodio
+                // de v1.3 (noviembre) puede haber cambiado: se intenta la ruta
+                // de episodio y como respaldo la pagina base de la serie.
+                var pageUrls = isTv ? [
+                    BASE_URL + "/series/" + currentSlug + "/temporada/" + s + "/episodio/" + e,
+                    BASE_URL + "/series/" + currentSlug
+                ] : [
+                    BASE_URL + "/movies/" + currentSlug
+                ];
+                var usedPageUrl = pageUrls[0];
 
-                return fetchWithTimeout(pageUrl, { headers: DEFAULT_HEADERS }, NETWORK_TIMEOUT)
-                    .then(function(res) {
-                        if (!res || !res.ok) return null;
-                        captureCookies(res);
-                        return textWithTimeout(res, 3000);
-                    })
+                function fetchPageHtml(pIdx) {
+                    if (pIdx >= pageUrls.length) return Promise.resolve(null);
+                    usedPageUrl = pageUrls[pIdx];
+                    return fetchWithTimeout(usedPageUrl, { headers: DEFAULT_HEADERS }, NETWORK_TIMEOUT)
+                        .then(function(res) {
+                            if (!res || !res.ok) {
+                                logDiag("pagina HTTP " + (res ? res.status : "null") + ": " + usedPageUrl.replace(BASE_URL, ""));
+                                return fetchPageHtml(pIdx + 1);
+                            }
+                            captureCookies(res);
+                            return textWithTimeout(res, 3500).then(function(html) {
+                                if (html) return html;
+                                return fetchPageHtml(pIdx + 1);
+                            });
+                        })
+                        .catch(function() {
+                            return fetchPageHtml(pIdx + 1);
+                        });
+                }
+
+                return fetchPageHtml(0)
                     .then(function(html) {
                         if (!html) return null;
 
@@ -912,48 +1235,55 @@ function getStreamsInner(tmdbId, mediaType, seasonNum, episodeNum) {
                             return pageLinks;
                         }
 
-                        var idMatch = isTv ?
-                            (html.match(/\\?"episodeId\\?"\s*:\s*\\?"([^"\\]+)\\?"/i) || html.match(/episodeId\s*:\s*["']([^"']+)["']/i)) :
-                            (html.match(/\\?"movieId\\?"\s*:\s*\\?"([^"\\]+)\\?"/i) || html.match(/movieId\s*:\s*["']([^"']+)["']/i));
-
-                        var entityId = idMatch ? idMatch[1] : null;
+                        // v2.0 - id interno nuevo (props del player / contentId /
+                        // movieId|episodeId / rutas API en el HTML).
+                        var entityId = extractContentId(html, isTv ? "episode" : "movie");
                         if (!entityId) {
                             logDiag("sin enlaces embebidos ni id interno en la pagina");
                             return null;
                         }
+                        logDiag("id interno OK: " + entityId + " (" + Math.round(tvElapsed()) + "ms)");
 
-                        var streamApi = isTv ?
-                            (BASE_URL + "/api/series/episode/" + entityId + "/stream") :
-                            (BASE_URL + "/api/movies/" + entityId + "/stream");
+                        // v2.0 - variantes de la API (series: episode/{id} y {id})
+                        var apiPaths = isTv ? [
+                            "/api/series/episode/" + entityId + "/stream",
+                            "/api/series/" + entityId + "/stream"
+                        ] : [
+                            "/api/movies/" + entityId + "/stream"
+                        ];
 
-                        // v1.3 - FALLBACK: la API exige sesion. Bootstrap de
+                        // v1.3/v2.0 - FALLBACK: la API exige sesion. Bootstrap de
                         // x-session-id (POST /api/session/sync) + cabeceras de
                         // navegador real + cookies de pagina. Si el token que
                         // teniamos fue rechazado (403), se regenera UNA vez.
-                        function callStreamApi(tok) {
-                            var headers = buildApiHeaders(pageUrl);
+                        function callStreamApi(tok, apiIdx) {
+                            if (apiIdx >= apiPaths.length) {
+                                return Promise.resolve({ status: 0, body: null });
+                            }
+                            var headers = buildApiHeaders(usedPageUrl);
                             if (tok) headers["x-session-id"] = tok;
-                            return fetchWithTimeout(streamApi, { headers: headers }, NETWORK_TIMEOUT)
+                            return fetchWithTimeout(BASE_URL + apiPaths[apiIdx], { headers: headers }, NETWORK_TIMEOUT)
                                 .then(function(r) {
                                     if (!r || !r.ok) {
-                                        logDiag("API HTTP " + (r ? r.status : "null") + ((r && r.status === 403) ? " (sesion rechazada)" : ""));
-                                        return { status: r ? r.status : 0, body: null };
+                                        logDiag("API HTTP " + (r ? r.status : "null") + " en " + apiPaths[apiIdx] + ((r && r.status === 403) ? " (sesion rechazada o challenge)" : ""));
+                                        return callStreamApi(tok, apiIdx + 1);
                                     }
                                     captureCookies(r);
                                     return textWithTimeout(r, 3000).then(function(body) {
-                                        return { status: r.status, body: body };
+                                        if (body) return { status: r.status, body: body };
+                                        return callStreamApi(tok, apiIdx + 1);
                                     });
                                 });
                         }
 
                         return ensureSessionToken(false).then(function(tok) {
-                            return callStreamApi(tok).then(function(first) {
+                            return callStreamApi(tok, 0).then(function(first) {
                                 if (first.body) return first.body;
                                 if (first.status === 403 && tok) {
                                     logDiag("regenerando sesion y reintentando API");
                                     return ensureSessionToken(true).then(function(tok2) {
                                         if (!tok2 || tok2 === tok) return null;
-                                        return callStreamApi(tok2).then(function(second) { return second.body; });
+                                        return callStreamApi(tok2, 0).then(function(second) { return second.body; });
                                     });
                                 }
                                 return null;
